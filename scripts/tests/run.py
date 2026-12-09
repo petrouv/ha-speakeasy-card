@@ -3,8 +3,9 @@
 
 The stand (stand.html) gives the card stand-ins for the Home Assistant frontend (a fake `hass`, minimal
 `ha-card` / `ha-icon` elements), a fake go2rtc WebSocket and, when a test asks for it, the Speakeasy
-integration's record protocol. The tests themselves are in tests.js; this script serves the repository, makes
-the HLS fixtures, routes the network and reports the results.
+integration's record protocol. The tests themselves are in tests.js; this script serves the repository (with the
+WebRTC Camera integration's frames of go2rtc streams, `poster`), makes the HLS fixtures, routes the network and
+reports the results.
 
 Needs Playwright for Python, Google Chrome (Playwright channel `chrome`: Chromium builds have neither H.264 nor
 native HLS) and ffmpeg (with libx264) on PATH or in $FFMPEG. hls.js is the file the build writes next to the
@@ -49,6 +50,13 @@ HANG_SECONDS = 40
 # the first segment a test wants slow (a server that takes a while to cut it) is answered after this long
 SLOW_SECONDS = 10
 TEST_TIMEOUT = 90   # seconds per test, enforced in the page
+# The frame the WebRTC Camera integration's `poster` answers with: a JPEG of one colour (blue), unlike any picture of
+# the stand's streams, made once per SNAPSHOT_VERSION. Bump it when the command changes.
+SNAPSHOT_VERSION = 1
+SNAPSHOT_SIZE = '160x120'
+# a `slow_*` poster is answered after this long, and a `trickle_*` one sends the rest of its body after it: past the
+# shortened SNAPSHOT_TIMEOUT of a test that wants the card to give up, well within the card's own 30 s
+SNAPSHOT_SLOW_SECONDS = 3
 
 # A test with the option `insecure` opens the stand under this name instead of 127.0.0.1: Chrome maps it to the
 # local server, and the page is not a secure context (like Home Assistant on plain http in a LAN), so APIs such as
@@ -128,6 +136,25 @@ def make_fixtures():
     return out
 
 
+def make_snapshot():
+    """Encode the poster frame once per SNAPSHOT_VERSION into the cache; returns its path."""
+    path = os.path.join(CACHE_DIR, f'snapshot-v{SNAPSHOT_VERSION}.jpeg')
+    if os.path.exists(path):
+        return path
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    partial = path + '.part'
+    command = [
+        find_ffmpeg(), '-hide_banner', '-loglevel', 'error', '-y',
+        '-f', 'lavfi', '-i', f'color=c=blue:size={SNAPSHOT_SIZE}',
+        '-frames:v', '1', '-update', '1', '-f', 'image2', '-c:v', 'mjpeg', partial,
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode:
+        fail('ffmpeg could not make the snapshot fixture:\n' + result.stderr)
+    os.replace(partial, path)
+    return path
+
+
 class StandServer(http.server.ThreadingHTTPServer):
     daemon_threads = True
 
@@ -145,9 +172,11 @@ class StandHandler(http.server.SimpleHTTPRequestHandler):
     /api/webrtc/hls/<key>/...        the same live stream where upstream looks for go2rtc's HLS
     /hang/...                        answered (404) only after HANG_SECONDS
     /slow/<fixture path>             the fixture, its first segment per key only after SLOW_SECONDS
+    /api/webrtc/ws?poster=<name>     the WebRTC Camera integration's frame of a go2rtc stream, see send_poster()
     Segments sit next to their playlist (segNNN.ts). Nothing is cached: every test starts its own stream.
     """
     fixture_dir = None
+    snapshot_path = None
     live_starts = {}
     live_lock = threading.Lock()
     slow_keys = set()
@@ -160,7 +189,11 @@ class StandHandler(http.server.SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
+        if path == '/api/webrtc/ws':
+            self.send_poster(parse_qs(url.query).get('poster', [''])[0])
+            return
         if path.startswith('/hang/'):
             time.sleep(HANG_SECONDS)
             self.send_error(404)
@@ -190,6 +223,30 @@ class StandHandler(http.server.SimpleHTTPRequestHandler):
             last = min(newest, FIXTURE_SEGMENTS - 1)
             self.send_text(self.playlist(max(0, last - LIVE_WINDOW + 1), last, newest >= FIXTURE_SEGMENTS - 1))
 
+    def send_poster(self, name):
+        """Answer a `poster` request by the poster's name, as the WebRTC Camera integration might: `deny_*` 403
+        (a user who is not an administrator, from WebRTC Camera 3.7.0), `empty_*` 200 with no body (a source with
+        nothing to give), `fail_*` 500, `text_*` 200 with something that is not a JPEG, `bad_*` 200 `image/jpeg`
+        whose body is not one (no FF D8), `slow_*` the frame after SNAPSHOT_SLOW_SECONDS, `trickle_*` the headers
+        and the first half of the frame at once, the rest after SNAPSHOT_SLOW_SECONDS; any other name the frame at
+        once. The signature is not checked: the tests look at what was signed and requested."""
+        if name.startswith('deny_'):
+            self.send_error(403)
+        elif name.startswith('fail_'):
+            self.send_error(500)
+        elif name.startswith('empty_'):
+            self.send_body(b'', 'image/jpeg')
+        elif name.startswith('text_'):
+            self.send_body(b'no frame', 'text/plain')
+        elif name.startswith('bad_'):
+            self.send_body(b'no frame, but labelled as one', 'image/jpeg')
+        elif name.startswith('trickle_'):
+            self.send_trickle(self.snapshot_path, 'image/jpeg')
+        else:
+            if name.startswith('slow_'):
+                time.sleep(SNAPSHOT_SLOW_SECONDS)
+            self.send_file(self.snapshot_path, 'image/jpeg')
+
     @staticmethod
     def playlist(first, last, ended):
         lines = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:1', f'#EXT-X-MEDIA-SEQUENCE:{first}']
@@ -210,6 +267,24 @@ class StandHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(404)
             return
         self.send_body(data, content_type)
+
+    def send_trickle(self, path, content_type):
+        """Send the headers and the first half of a file, the rest only after SNAPSHOT_SLOW_SECONDS: a body that
+        stalls on its way. A client that gave up meanwhile has closed the connection."""
+        with open(path, 'rb') as f:
+            data = f.read()
+        half = len(data) // 2
+        self.send_response(200)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data[:half])
+            self.wfile.flush()
+            time.sleep(SNAPSHOT_SLOW_SECONDS)
+            self.wfile.write(data[half:])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def send_body(self, data, content_type):
         self.send_response(200)
@@ -297,6 +372,7 @@ def main():
     if not any(HLS_JS_PATH_RE.fullmatch('/' + name) for name in os.listdir(ROOT_DIR)):
         fail('no hls.light-<version>.min.js next to the bundle: run python3 scripts/build.py first')
     StandHandler.fixture_dir = make_fixtures()
+    StandHandler.snapshot_path = make_snapshot()
 
     handler = functools.partial(StandHandler, directory=ROOT_DIR)
     server = StandServer(('127.0.0.1', 0), handler)

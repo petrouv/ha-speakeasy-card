@@ -1108,7 +1108,9 @@ export class VideoRTCExt extends VideoRTC {
     /**
      * Replaces upstream (same steps) without its `this.video.controls = false`, as onmjpeg(). The helper video
      * only decodes go2rtc's chunks into the poster: it is never shown, and the user's pause stops its chunks with
-     * the socket (stopForPause()).
+     * the socket (stopForPause()). Unlike upstream, a chunk still decoding as its socket goes (a stream switch, a
+     * pause, WebRTC winning) draws nothing: its frame would land after the switch took the old stream's frame out
+     * of the poster (the card's dropOtherStreamFrame()), and stay there till the new stream's first.
      */
     onmp4() {
         /** @type {HTMLCanvasElement} **/
@@ -1122,7 +1124,9 @@ export class VideoRTCExt extends VideoRTC {
         video2.playsInline = true;
         video2.muted = true;
 
+        const ws = this.ws;
         video2.addEventListener('loadeddata', () => {
+            if (this.ws !== ws) return;
             if (!context) {
                 canvas.width = video2.videoWidth;
                 canvas.height = video2.videoHeight;

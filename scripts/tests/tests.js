@@ -76,6 +76,73 @@ const clickIcon = (card, action) => {
 const check = (t, label, actual, expected) => t.ok(label, JSON.stringify(actual) === JSON.stringify(expected),
     {actual, expected});
 
+/** Paths of the `auth/sign_path` requests for a frame from the server (a snapshot's, or a go2rtc `poster`). */
+const posterSigns = () => stand.calls.filter(msg => msg.type === 'auth/sign_path' && msg.path.includes('poster='))
+    .map(msg => msg.path);
+/** Path and query of every fetch() of the WebRTC Camera integration's address that has been answered. */
+const posterFetches = () => performance.getEntriesByType('resource')
+    .filter(entry => entry.initiatorType === 'fetch')
+    .map(entry => new URL(entry.name))
+    .filter(url => url.pathname === '/api/webrtc/ws')
+    .map(url => url.pathname + url.search);
+/**
+ * Watch the cards' fetch() of the WebRTC Camera integration's address from now on: what Resource Timing cannot
+ * show, the request's options. Returns `list`, each request as {path, cache, signal, answered} (`signal` the
+ * AbortSignal it was given, or null; `answered` set once the response's headers came, its body maybe not yet), and
+ * `restore()`, which puts fetch() back.
+ */
+const watchPosterFetches = () => {
+    const list = [];
+    const original = window.fetch;
+    window.fetch = (resource, init) => {
+        const url = new URL(String(resource), location.href);
+        const response = original.call(window, resource, init);
+        if (url.pathname !== '/api/webrtc/ws') return response;
+        const request = {path: url.pathname + url.search, cache: init && init.cache,
+            signal: (init && init.signal) || null, answered: false};
+        list.push(request);
+        return response.then(answer => {
+            request.answered = true;
+            return answer;
+        });
+    };
+    return {list, restore: () => { window.fetch = original; }};
+};
+/** The name of a snapshot file. */
+const SNAPSHOT_NAME = /^snapshot_\d{8}T\d{6}\.jpeg$/;
+/** The blue of the stand's frame from the server (run.py's snapshot fixture), through JPEG. */
+const isBlue = pixel => !!pixel && pixel[0] < 60 && pixel[1] < 60 && pixel[2] > 180 && pixel[3] === 255;
+
+/**
+ * What a download saved: the file name, the Blob's type, whether its bytes start as a JPEG (FF D8), and the
+ * picture's size and centre pixel (null where the browser cannot decode it). Null for a download with no Blob.
+ */
+const savedFile = async download => {
+    if (!download || !download.blob) return null;
+    const blob = download.blob;
+    const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+    let bitmap = null;
+    try {
+        bitmap = await createImageBitmap(blob);
+    } catch (e) {
+        // not a picture the browser can decode
+    }
+    let pixel = null;
+    if (bitmap) {
+        const canvas = document.createElement('canvas');
+        canvas.width = bitmap.width;
+        canvas.height = bitmap.height;
+        const context = canvas.getContext('2d');
+        context.drawImage(bitmap, 0, 0);
+        pixel = [...context.getImageData(bitmap.width >> 1, bitmap.height >> 1, 1, 1).data];
+    }
+    return {name: download.name, type: blob.type, jpeg: head[0] === 0xFF && head[1] === 0xD8,
+        size: bitmap ? `${bitmap.width}x${bitmap.height}` : null, pixel};
+};
+/** A saved file is the stand's frame from the server, as a snapshot file. */
+const isServerFrame = file => !!file && file.jpeg && file.type === 'image/jpeg' && file.size === '160x120'
+    && isBlue(file.pixel) && SNAPSHOT_NAME.test(file.name);
+
 /** The centre pixel the video shows now, as [r, g, b, a]: all zero when it draws nothing. */
 const centrePixel = video => {
     const canvas = document.createElement('canvas');
@@ -351,7 +418,11 @@ window.TESTS = {
             t.ok('screenshot enabled', tool(card, 'screenshot').disabled === false);
             downloads.length = 0;
             tool(card, 'screenshot').click();
-            t.ok('screenshot saved', downloads.length === 1 && downloads[0].startsWith('data:image/jpeg'), downloads);
+            t.ok('screenshot saved', await until(() => downloads.length === 1, 3000), downloads);
+            const file = await savedFile(downloads[0]);
+            t.ok('screenshot: the frame as a JPEG file at the stream\'s resolution', file && file.jpeg
+                && file.type === 'image/jpeg' && file.size === '320x180' && SNAPSHOT_NAME.test(file.name), file);
+            t.ok('screenshot: nothing asked from the server', posterSigns().length === 0, posterSigns());
             card.toggleStats(true);
             await card.updateStats();
             t.ok('stats name the engine', q(card, '.stats-overlay').innerText.startsWith('HLS.JS'),
@@ -921,6 +992,86 @@ window.TESTS = {
         },
     },
 
+    'record download: Stop saves the file through <a download> in a browser and in the companion apps alike': {
+        run: async t => {
+            stand.recorder = true;
+            const record = card => tool(card, 'record');
+            const card = make({url: 'cam', muted: true});
+            t.ok('record visible', await until(() => !record(card).hidden));
+            // the Speakeasy integration's start and stop, and Home Assistant's media source; `resolvable` false
+            // makes resolve_media fail
+            let n = 0;
+            let resolvable = true;
+            const file = id => `cam_${id}.mp4`;
+            const folder = 'media-source://media_source/local/recordings/cam/';
+            const hass = card.hass;
+            const callWS = hass.callWS;
+            hass.callWS = msg => {
+                if (msg.type === 'speakeasy/record/start') {
+                    stand.calls.push(msg);
+                    return Promise.resolve({id: `rec${++n}`, source: msg.source, name: 'cam',
+                        started_at: new Date().toISOString(), status: 'recording'});
+                }
+                if (msg.type === 'speakeasy/record/stop') {
+                    stand.calls.push(msg);
+                    return Promise.resolve({id: msg.recording_id, reason: 'user', filename: file(msg.recording_id),
+                        media_content_id: folder + file(msg.recording_id)});
+                }
+                if (msg.type === 'media_source/resolve_media') {
+                    stand.calls.push(msg);
+                    if (!resolvable) return Promise.reject({code: 'unknown_media_source', message: 'gone'});
+                    const path = msg.media_content_id.slice(folder.length);
+                    return Promise.resolve({url: `/media/local/recordings/cam/${path}?authSig=rec`,
+                        mime_type: 'video/mp4'});
+                }
+                return callWS(msg);
+            };
+            const recordOnce = async label => {
+                record(card).click();
+                t.ok(`${label}: recording`, await until(() => record(card).dataset.state === 'recording', 3000),
+                    record(card).dataset.state);
+                record(card).click();
+            };
+            const saved = id => ({href: `${location.origin}/media/local/recordings/cam/${file(id)}?authSig=rec`,
+                name: file(id), blob: null, attached: true});
+            const download = i => downloads[i] && {href: downloads[i].href, name: downloads[i].name,
+                blob: downloads[i].blob, attached: downloads[i].attached};
+
+            // a browser
+            await recordOnce('browser');
+            t.ok('browser: saved', await until(() => downloads.length === 1, 3000), [downloads, notices]);
+            check(t, 'browser: the address Home Assistant resolved, not fetched into a blob, the link in the document',
+                download(0), saved('rec1'));
+            const resolve = stand.calls.filter(msg => msg.type === 'media_source/resolve_media');
+            t.ok('browser: resolved for an hour', resolve.length === 1 && resolve[0].expires === 3600
+                && resolve[0].media_content_id === folder + file('rec1'), resolve);
+            t.ok('browser: no notice', notices.length === 0, notices);
+
+            // Home Assistant's Android app (`externalApp`) and its iOS app (`webkit.messageHandlers.externalBus`):
+            // the same download, which their web views save; no toast with an "Open" that would save nothing
+            window.externalApp = {externalBus() {}};
+            await recordOnce('android');
+            t.ok('android: saved', await until(() => downloads.length === 2, 3000), [downloads, notices]);
+            check(t, 'android: the same download', download(1), saved('rec2'));
+            t.ok('android: no notice', notices.length === 0, notices);
+            delete window.externalApp;
+            window.webkit = {messageHandlers: {externalBus: {postMessage() {}}}};
+            await recordOnce('ios');
+            t.ok('ios: saved', await until(() => downloads.length === 3, 3000), [downloads, notices]);
+            check(t, 'ios: the same download', download(2), saved('rec3'));
+            t.ok('ios: no notice', notices.length === 0, notices);
+
+            // no address for it: where the file is, and nothing to click
+            resolvable = false;
+            await recordOnce('unresolved');
+            t.ok('unresolved: where the file is', await until(() => notices.length === 1, 3000), notices);
+            check(t, 'unresolved: the notice', notices, [card.t('recordSaved') + file('rec4') + '. '
+                + card.t('recordWhere') + 'recordings/cam']);
+            t.ok('unresolved: nothing saved', downloads.length === 3, downloads);
+            delete window.webkit;
+        },
+    },
+
     'talk only on streams that can carry a microphone': {
         run: async t => {
             const card = make({
@@ -943,7 +1094,9 @@ window.TESTS = {
 
     'tools a stream cannot serve are really disabled': {
         run: async t => {
-            const card = make({streams: [{iframe: FRAME}, {url: 'cam'}], muted: true});
+            // `server`: no frame from the server either (see the snapshot tests), so Snapshot is dimmed with the rest
+            const card = make({streams: [{iframe: FRAME}, {url: 'cam'}], server: 'http://go2rtc.test:1984',
+                muted: true});
             t.ok('frame shown', await until(() => frames(card) === 1));
             for (const action of VIDEO_TOOLS) {
                 const button = tool(card, action);
@@ -962,7 +1115,9 @@ window.TESTS = {
             tool(card, 'info').click();
             t.ok('iframe: info click ignored', !statsOpen(card));
             t.ok('iframe: play click ignored', card.video.paused === paused);
-            t.ok('iframe: screenshot click ignored', downloads.length === 0, downloads);
+            await sleep(300);
+            t.ok('iframe: screenshot click ignored', downloads.length === 0 && posterSigns().length === 0,
+                [downloads, posterSigns()]);
             t.ok('iframe: fullscreen click ignored', !document.fullscreenElement);
             switchTo(t, card, 1);
             await until(() => !card.iframeEmbed.active);
@@ -976,6 +1131,7 @@ window.TESTS = {
             t.ok('foreign native: screenshot disabled', tool(foreign, 'screenshot').disabled === true);
             downloads.length = 0;
             clickIcon(foreign, 'screenshot');
+            await sleep(300);
             t.ok('foreign native: screenshot click ignored', downloads.length === 0, downloads);
             t.ok('foreign native: other tools enabled', tool(foreign, 'info').disabled === false);
         },
@@ -5218,6 +5374,721 @@ window.TESTS = {
             t.ok('socket open', await until(() => openSockets() === 1, 3000));
             t.ok('no poster', !card.video.getAttribute('poster'), card.video.getAttribute('poster'));
             t.ok('no retry for the stream', stand.calls.filter(msg => msg.type === 'auth/sign_path').length === 2);
+        },
+    },
+
+    // --- go2rtc's mjpeg / mp4 frames in the poster across a switch: the old stream's last one goes
+
+    'go2rtc mjpeg poster: a switch takes the old stream\'s frame out at once; Reload stream keeps it till the next': {
+        run: async t => {
+            // go2rtc's mjpeg frames: a JPEG's start and end markers around a number
+            const jpeg = n => new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]).buffer;
+            const poster = card => card.video.getAttribute('poster') || '';
+            const frame = card => poster(card).startsWith('data:image/jpeg');
+            const card = make({streams: [{url: 'cam_hd'}, {url: 'cam_sd'}, {url: 'cam_ld'}], mode: 'mjpeg',
+                muted: true});
+            const state = () => [poster(card).slice(0, 40), sockets.length, openSockets(), asked('mjpeg'),
+                card.userPaused, card._pauseStopped];
+            t.ok('HD: mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 1, 3000), state());
+            sendData(card, jpeg(1));
+            t.ok('HD: its frame in the poster', await until(() => frame(card), 1000), state());
+            const hdFrame = poster(card);
+
+            // the same stream again: its last frame is still a picture of it, kept till the next one comes
+            tool(card, 'reconnect').click();
+            t.ok('Reload stream: mjpeg asked for again', await until(() => sockets.length === 2
+                && openSockets() === 1 && asked('mjpeg') === 2, 3000), state());
+            t.ok('Reload stream: HD\'s last frame kept till its next', poster(card) === hdFrame, state());
+            sendData(card, jpeg(2));
+            t.ok('Reload stream: the next frame replaces it', await until(() => frame(card)
+                && poster(card) !== hdFrame, 1000), state());
+
+            // another stream: HD's frame is no picture of it, and none is configured
+            switchTo(t, card, 1);
+            t.ok('switch to SD: HD\'s frame gone at once', !poster(card), state());
+            t.ok('SD: mjpeg asked for', await until(() => sockets.length === 3 && openSockets() === 1
+                && asked('mjpeg') === 3, 3000), state());
+            t.ok('SD: no frame before its first', !poster(card), state());
+            sendData(card, jpeg(3));
+            t.ok('SD: its frame in the poster', await until(() => frame(card), 1000), state());
+
+            // the user's pause stops SD on its frame; a switch from there drops it all the same
+            tool(card, 'play').click();
+            t.ok('SD paused: stopped on its frame', await until(() => card._pauseStopped && openSockets() === 0,
+                1000) && frame(card), state());
+            switchTo(t, card, 2);
+            t.ok('switch to LD from the pause: SD\'s frame gone at once', !poster(card), state());
+            t.ok('LD: plays, mjpeg asked for', await until(() => sockets.length === 4 && openSockets() === 1
+                && asked('mjpeg') === 4, 3000) && !card.userPaused, state());
+            t.ok('LD: no frame before its first', !poster(card), state());
+            sendData(card, jpeg(4));
+            t.ok('LD: its frame in the poster', await until(() => frame(card), 1000), state());
+
+            // the user's pause, spared for a talk on its way, then a hidden tab's teardown: LD's frame is kept as
+            // the paused one (freezeFrame())
+            card._micPending = true;
+            tool(card, 'play').click();
+            card.DISCONNECT_TIMEOUT = 300;
+            setHidden(true);
+            await sleep(600);
+            card._micPending = false;
+            t.ok('LD paused, hidden: torn down, its frame kept as the paused one', !!card._frozenPoster && frame(card)
+                && card._pauseStopped && openSockets() === 0, state());
+            setHidden(false);
+            await sleep(300);
+
+            // a new source for the stream shown (the card's editor): the same as a switch, also from that pause
+            const config = url => ({streams: [{url: 'cam_hd'}, {url: 'cam_sd'}, {url}], mode: 'mjpeg', muted: true});
+            card.setConfig(config('cam_xd'));
+            t.ok('new source in setConfig: LD\'s frame gone at once', !poster(card) && !card._frozenPoster, state());
+            t.ok('XD: mjpeg asked for', await until(() => sockets.length === 5 && openSockets() === 1
+                && asked('mjpeg') === 5, 3000), state());
+            t.ok('XD: no frame before its first', !poster(card), state());
+            sendData(card, jpeg(5));
+            t.ok('XD: its frame in the poster', await until(() => frame(card), 1000), state());
+
+            // an edit that leaves the source alone: no reconnect, the frame stays
+            const xdFrame = poster(card);
+            card.setConfig({...config('cam_xd'), title: 'Door'});
+            await sleep(300);
+            t.ok('an edit of the title: XD\'s frame kept, the same socket', poster(card) === xdFrame
+                && sockets.length === 5 && openSockets() === 1, state());
+
+            // another `mode` of the same stream: a reconnect, and the same camera, its frame kept till the next
+            card.setConfig({...config('cam_xd'), mode: 'mp4'});
+            t.ok('XD in mp4: asked for on a new socket', await until(() => sockets.length === 6 && openSockets() === 1
+                && asked('mp4') === 1, 3000), state());
+            t.ok('XD in mp4: its mjpeg frame kept till the next', poster(card) === xdFrame, state());
+        },
+    },
+
+    'go2rtc mjpeg poster: a switch or a new source in setConfig puts the configured poster back over the old frame': {
+        run: async t => {
+            const jpeg = n => new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]).buffer;
+            const poster = card => card.video.getAttribute('poster') || '';
+            const frame = card => poster(card).startsWith('data:image/jpeg');
+
+            // a remote poster: the one the card shows again, at once
+            const remote = '/images/camera-cat.jpg';
+            const config = streams => ({streams, mode: 'mjpeg', poster: remote, muted: true});
+            const card = make(config([{url: 'cam_hd'}, {url: 'cam_sd'}]));
+            t.ok('remote: the poster at first', poster(card) === remote, poster(card));
+            t.ok('remote: mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 1, 3000));
+            sendData(card, jpeg(1));
+            t.ok('remote: HD\'s frame in the poster', await until(() => frame(card), 1000));
+            switchTo(t, card, 1);
+            t.ok('remote: a switch puts the remote poster back at once', poster(card) === remote,
+                poster(card).slice(0, 40));
+            t.ok('remote: SD\'s mjpeg asked for', await until(() => sockets.length === 2 && openSockets() === 1
+                && asked('mjpeg') === 2, 3000));
+            t.ok('remote: still the remote poster before SD\'s first frame', poster(card) === remote,
+                poster(card).slice(0, 40));
+            sendData(card, jpeg(2));
+            t.ok('remote: SD\'s frame in the poster', await until(() => frame(card), 1000));
+            card.setConfig(config([{url: 'cam_ld'}]));
+            t.ok('remote: a new source in setConfig puts it back at once', poster(card) === remote,
+                poster(card).slice(0, 40));
+            t.ok('remote: LD\'s mjpeg asked for', await until(() => sockets.length === 3 && openSockets() === 1
+                && asked('mjpeg') === 3, 3000));
+            t.ok('remote: still the remote poster before LD\'s first frame', poster(card) === remote,
+                poster(card).slice(0, 40));
+            card.DISCONNECT_TIMEOUT = 100;
+            card.remove();
+            await sleep(300);
+
+            // a go2rtc poster: signed anew by the new stream's connect, the old frame gone till then
+            const goConfig = streams => ({streams, mode: 'mjpeg', poster: 'cam_still', muted: true});
+            const signed = make(goConfig([{url: 'cam_hd'}, {url: 'cam_sd'}]));
+            const still = '/api/webrtc/ws?poster=cam_still&authSig=test';
+            t.ok('go2rtc: mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 4, 3000));
+            t.ok('go2rtc: the signed poster at first', poster(signed).endsWith(still), poster(signed));
+            sendData(signed, jpeg(3));
+            t.ok('go2rtc: HD\'s frame in the poster', await until(() => frame(signed), 1000));
+            let signs = posterSigns().length;
+            switchTo(t, signed, 1);
+            t.ok('go2rtc: HD\'s frame gone at once', !frame(signed), poster(signed).slice(0, 40));
+            t.ok('go2rtc: SD\'s connect signs the poster anew and shows it', await until(() => posterSigns().length
+                === signs + 1 && poster(signed).endsWith(still), 3000), [posterSigns(), poster(signed).slice(0, 40)]);
+            t.ok('go2rtc: SD\'s mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 5,
+                3000));
+
+            // a switch before SD's first frame: the poster holds no frame but the signed poster, which stays
+            switchTo(t, signed, 0);
+            t.ok('go2rtc: a switch before SD\'s first frame keeps the signed poster', poster(signed).endsWith(still),
+                poster(signed).slice(0, 40));
+            t.ok('go2rtc: HD\'s mjpeg asked for again', await until(() => openSockets() === 1
+                && asked('mjpeg') === 6, 3000));
+
+            // a new source in setConfig, the same go2rtc poster: the old frame goes at once, the new connect signs
+            // the poster anew
+            sendData(signed, jpeg(4));
+            t.ok('go2rtc: HD\'s frame in the poster again', await until(() => frame(signed), 1000));
+            signs = posterSigns().length;
+            signed.setConfig(goConfig([{url: 'cam_xd'}, {url: 'cam_sd'}]));
+            t.ok('go2rtc: a new source in setConfig takes HD\'s frame out at once', !frame(signed),
+                poster(signed).slice(0, 40));
+            t.ok('go2rtc: XD\'s connect signs the poster anew and shows it', await until(() => posterSigns().length
+                === signs + 1 && poster(signed).endsWith(still), 3000), [posterSigns(), poster(signed).slice(0, 40)]);
+            t.ok('go2rtc: XD\'s mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 7,
+                3000));
+        },
+    },
+
+    'go2rtc mp4 poster: a switch takes the old stream\'s frame out, also one it decodes after the switch': {
+        run: async t => {
+            const mp4 = await redMp4();
+            if (!t.ok('the stand records MP4', !!mp4)) return;
+            const poster = card => card.video.getAttribute('poster') || '';
+            const frame = card => poster(card).startsWith('data:image/jpeg');
+            const card = make({streams: [{url: 'cam_hd'}, {url: 'cam_sd'}], mode: 'mp4', muted: true});
+            const state = () => [poster(card).slice(0, 40), sockets.length, openSockets(), asked('mp4')];
+            t.ok('HD: mp4 asked for', await until(() => openSockets() === 1 && asked('mp4') === 1, 3000), state());
+            sendData(card, mp4);
+            t.ok('HD: its frame in the poster', await until(() => frame(card), 5000), state());
+
+            // a chunk the helper video is still decoding as the user switches: its frame is HD's too
+            sendData(card, mp4);
+            switchTo(t, card, 1);
+            t.ok('switch to SD: HD\'s frame gone at once', !poster(card), state());
+            t.ok('SD: mp4 asked for', await until(() => sockets.length === 2 && openSockets() === 1
+                && asked('mp4') === 2, 3000), state());
+            await sleep(1000);
+            t.ok('SD: no frame of HD\'s came back before its first', !poster(card), state());
+            sendData(card, mp4);
+            t.ok('SD: its frame in the poster', await until(() => frame(card), 5000), state());
+        },
+    },
+
+    // --- Snapshot: the frame on screen, else a frame from the server (saveScreenshot)
+
+    'snapshot: the frame on screen is saved as a JPEG file at its resolution, nothing asked from the server': {
+        run: async t => {
+            const card = make({url: 'cam', muted: true});
+            t.ok('offer sent', await until(() => !!card.pc && openSockets() === 1
+                && wsLog.some(msg => msg.type === 'webrtc/offer'), 3000));
+            const closePeer = await answerOffer(sockets[0]);
+            try {
+                t.ok('plays the peer\'s frames', await until(() => !card.video.paused && isRed(centrePixel(card.video)),
+                    8000));
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 3000), downloads);
+                const file = await savedFile(downloads[0]);
+                t.ok('the frame on screen as a JPEG file, at its resolution', file && file.jpeg
+                    && file.type === 'image/jpeg' && file.size === '64x48' && isRed(file.pixel), file);
+                t.ok('named by the moment', SNAPSHOT_NAME.test(file && file.name), file && file.name);
+                t.ok('from a blob: address', downloads[0].href.startsWith('blob:'), downloads[0].href);
+                t.ok('nothing asked from the server', posterSigns().length === 0 && posterFetches().length === 0,
+                    [posterSigns(), posterFetches()]);
+                t.ok('no notice', notices.length === 0, notices);
+                t.ok('never busy', tool(card, 'screenshot').disabled === false
+                    && !tool(card, 'screenshot').hasAttribute('aria-busy'));
+            } finally {
+                closePeer();
+            }
+        },
+    },
+
+    'snapshot: go2rtc mjpeg: the frame in the poster is saved as it came, also once paused': {
+        run: async t => {
+            // go2rtc's side: a frame every 100 ms on every open socket, as long as it stays open
+            let n = 0;
+            const feed = setInterval(() => {
+                for (const ws of sockets) {
+                    if (ws.readyState !== 1) continue;
+                    const frame = new Uint8Array([0xff, 0xd8, n++ & 0xff, 0xff, 0xd9]).buffer;
+                    ws.dispatchEvent(new MessageEvent('message', {data: frame}));
+                }
+            }, 100);
+            try {
+                const card = make({url: 'cam', mode: 'mjpeg', muted: true});
+                t.ok('frames arrive', await until(() => card.video.poster.startsWith('data:image/jpeg'), 3000));
+                tool(card, 'play').click();
+                t.ok('paused', card.userPaused);
+                const poster = card.video.poster;
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 3000), downloads);
+                const blob = downloads[0].blob;
+                check(t, 'the poster\'s bytes', blob && [...new Uint8Array(await blob.arrayBuffer())],
+                    [...atob(poster.split(',')[1])].map(c => c.charCodeAt(0)));
+                t.ok('as a JPEG file', blob && blob.type === 'image/jpeg' && SNAPSHOT_NAME.test(downloads[0].name),
+                    [blob && blob.type, downloads[0].name]);
+                t.ok('nothing asked from the server', posterSigns().length === 0, posterSigns());
+            } finally {
+                clearInterval(feed);
+            }
+        },
+    },
+
+    'snapshot: go2rtc mjpeg: a paused frame a hidden tab\'s teardown keeps (the pause spared a talk) is still saved': {
+        run: async t => {
+            // go2rtc's side, as above, while `feeding`
+            let n = 0;
+            let feeding = true;
+            const feed = setInterval(() => {
+                for (const ws of sockets) {
+                    if (!feeding || ws.readyState !== 1) continue;
+                    const frame = new Uint8Array([0xff, 0xd8, n++ & 0xff, 0xff, 0xd9]).buffer;
+                    ws.dispatchEvent(new MessageEvent('message', {data: frame}));
+                }
+            }, 100);
+            const bytes = dataUrl => [...atob(dataUrl.split(',')[1])].map(c => c.charCodeAt(0));
+            try {
+                const card = make({url: 'cam', mode: 'mjpeg', muted: true});
+                const state = () => [card.userPaused, card._pauseStopped, card._posterMode, openSockets(),
+                    card.video.poster.slice(0, 30)];
+                t.ok('frames arrive', await until(() => card.video.poster.startsWith('data:image/jpeg'), 3000));
+                // a talk on its way (the microphone asked for): stopForPause() spares the stream for it
+                card._micPending = true;
+                tool(card, 'play').click();
+                t.ok('paused, the stream spared', card.userPaused && !card._pauseStopped && openSockets() === 1,
+                    state());
+                // the hidden tab's timer ends the stream the pause spared: it stays stopped on its last frame
+                card.DISCONNECT_TIMEOUT = 300;
+                setHidden(true);
+                await sleep(600);
+                card._micPending = false;
+                t.ok('hidden: torn down, kept stopped, out of poster mode', card._pauseStopped && !card._posterMode
+                    && openSockets() === 0, state());
+                setHidden(false);
+                await sleep(300);
+                const poster = card.video.poster;
+                t.ok('back: still stopped on the last frame', poster.startsWith('data:image/jpeg')
+                    && openSockets() === 0, state());
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 3000), [downloads, notices]);
+                const blob = downloads[0] && downloads[0].blob;
+                check(t, 'the poster\'s bytes', blob && [...new Uint8Array(await blob.arrayBuffer())], bytes(poster));
+                t.ok('nothing asked from the server, no notice', posterSigns().length === 0 && notices.length === 0,
+                    [posterSigns(), notices]);
+
+                // the user's play starts the stream again over that frame, as over any last frame of mjpeg
+                feeding = false;
+                const opened = sockets.length;
+                tool(card, 'play').click();
+                t.ok('play: connects again', await until(() => openSockets() === 1 && sockets.length === opened + 1,
+                    3000), state());
+                t.ok('the frame still shown till the next', card.video.poster === poster, state());
+                feeding = true;
+                t.ok('new frames arrive', await until(() => card.video.poster !== poster, 3000), state());
+                const next = card.video.poster;
+                tool(card, 'screenshot').click();
+                t.ok('saved again', await until(() => downloads.length === 2, 3000), downloads);
+                check(t, 'the new frame\'s bytes', downloads[1] && [...new Uint8Array(await downloads[1].blob
+                    .arrayBuffer())], bytes(next));
+            } finally {
+                clearInterval(feed);
+            }
+        },
+    },
+
+    'snapshot: go2rtc before its first frame: a frame of the same stream from the server, signed with it, no notice': {
+        run: async t => {
+            const card = make({streams: [{url: ' cam_hd '}, {entity: 'camera.door'}], mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            t.ok('no frame on screen', !card.video.videoWidth);
+            t.ok('enabled', tool(card, 'screenshot').disabled === false);
+            const fetches = watchPosterFetches();
+            try {
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 5000), [downloads, notices]);
+            } finally {
+                fetches.restore();
+            }
+            t.ok('the frame from the server', isServerFrame(await savedFile(downloads[0])),
+                await savedFile(downloads[0]));
+            check(t, 'the stream (trimmed) signed as the poster', posterSigns(), ['/api/webrtc/ws?poster=cam_hd']);
+            check(t, 'fetched with the signature last', posterFetches(), ['/api/webrtc/ws?poster=cam_hd&authSig=test']);
+            // a cacheable answer would give a repeated press the same old frame
+            t.ok('fetched past the browser\'s cache, abortable', fetches.list.length === 1
+                && fetches.list[0].cache === 'no-store' && fetches.list[0].signal instanceof AbortSignal,
+                fetches.list.map(request => [request.path, request.cache, String(request.signal)]));
+            t.ok('no notice: the frame is of the stream on screen', notices.length === 0, notices);
+
+            switchTo(t, card, 1);
+            t.ok('entity: socket open', await until(() => sockets.length === 2 && openSockets() === 1, 3000));
+            tool(card, 'screenshot').click();
+            t.ok('entity: saved', await until(() => downloads.length === 2, 5000), [downloads, notices]);
+            t.ok('entity: the frame from the server', isServerFrame(await savedFile(downloads[1])));
+            t.ok('entity: signed as the poster', posterSigns().at(-1) === '/api/webrtc/ws?poster=camera.door',
+                posterSigns());
+            t.ok('entity: no notice', notices.length === 0, notices);
+        },
+    },
+
+    'snapshot: an iframe or a foreign native hls on screen: a frame of the first go2rtc stream, a notice names it (en, ru)': {
+        options: {lang: 'en'},
+        run: async t => {
+            const foreign = {hls: live('foreign', OTHER), hls_engine: 'native'};
+            const card = make({streams: [{url: 'cam'}, {iframe: FRAME}, foreign], mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            switchTo(t, card, 1);
+            t.ok('iframe: frame shown', await until(() => frames(card) === 1));
+            t.ok('iframe: snapshot enabled', tool(card, 'screenshot').disabled === false);
+            t.ok('iframe: the other video tools dimmed', ['play', 'info'].every(a => tool(card, a).disabled === true));
+            tool(card, 'screenshot').click();
+            t.ok('iframe: saved', await until(() => downloads.length === 1, 5000), [downloads, notices]);
+            t.ok('iframe: the frame from the server', isServerFrame(await savedFile(downloads[0])));
+            check(t, 'iframe: of the first go2rtc stream', posterSigns(), ['/api/webrtc/ws?poster=cam']);
+            check(t, 'iframe: the notice names it', notices, ['Snapshot from stream HD']);
+
+            switchTo(t, card, 2);
+            t.ok('foreign native: plays', await until(() => playsWith(card, 'native')), card.statusLog);
+            t.ok('foreign native: snapshot enabled', tool(card, 'screenshot').disabled === false);
+            notices.length = 0;
+            tool(card, 'screenshot').click();
+            t.ok('foreign native: saved', await until(() => downloads.length === 2, 5000), [downloads, notices]);
+            t.ok('foreign native: the frame from the server', isServerFrame(await savedFile(downloads[1])));
+            check(t, 'foreign native: the notice names it', notices, ['Snapshot from stream HD']);
+
+            card.hass = makeHass('ru');
+            notices.length = 0;
+            tool(card, 'screenshot').click();
+            t.ok('ru: saved', await until(() => downloads.length === 3, 5000), [downloads, notices]);
+            check(t, 'ru: the notice', notices, ['Снимок с потока HD']);
+        },
+    },
+
+    'snapshot: a canvas that turns out tainted: a frame from the server, else the notice that the browser will not': {
+        options: {lang: 'en'},
+        run: async t => {
+            // what the browser throws for a canvas another origin's frame tainted where canScreenshot could not
+            // foresee it (the browser's own HLS whose segments, or a redirect, lead to another origin)
+            const toBlob = HTMLCanvasElement.prototype.toBlob;
+            HTMLCanvasElement.prototype.toBlob = () => { throw new DOMException('tainted', 'SecurityError'); };
+            try {
+                const card = make({streams: [{hls: live(), hls_engine: 'hlsjs'}, {url: 'cam'}], muted: true});
+                t.ok('plays with hls.js', await until(() => playsWith(card, 'hlsjs')), card.statusLog);
+                t.ok('enabled', tool(card, 'screenshot').disabled === false);
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 5000), [downloads, notices]);
+                t.ok('the frame from the server', isServerFrame(await savedFile(downloads[0])),
+                    await savedFile(downloads[0]));
+                check(t, 'of the go2rtc stream', posterSigns(), ['/api/webrtc/ws?poster=cam']);
+                check(t, 'the notice names it', notices, ['Snapshot from stream SD']);
+                card.remove();
+
+                notices.length = 0;
+                const alone = make({hls: live(), hls_engine: 'hlsjs', muted: true});
+                t.ok('no go2rtc stream: plays with hls.js', await until(() => playsWith(alone, 'hlsjs')),
+                    alone.statusLog);
+                tool(alone, 'screenshot').click();
+                t.ok('no go2rtc stream: a notice', await until(() => notices.length > 0, 3000), notices);
+                check(t, 'no go2rtc stream: the browser will not let it', notices,
+                    ['Snapshot unavailable: the browser does not let the card save this stream\'s picture']);
+                t.ok('no go2rtc stream: nothing saved, nothing asked', downloads.length === 1
+                    && posterSigns().length === 1, [downloads, posterSigns()]);
+            } finally {
+                HTMLCanvasElement.prototype.toBlob = toBlob;
+            }
+        },
+    },
+
+    'snapshot: go2rtc MSE that knows its size but has no frame yet: a frame from the server, not a black file': {
+        run: async t => {
+            const chunks = await redWebm(500);
+            const card = make({url: 'cam', mode: 'mse', muted: true});
+            t.ok('MSE asked for', await until(() => openSockets() === 1 && asked('mse') === 1, 3000));
+            sockets[0].reply({type: 'mse', value: 'video/webm; codecs="vp8"'});
+            await sleep(100);
+            // go2rtc sends the init segment first and then waits for the camera's key frame: here the WebM up to its
+            // first Cluster (1F 43 B6 75), with the size and no frame
+            const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
+            const cluster = bytes.findIndex((b, i) => b === 0x1F && bytes[i + 1] === 0x43 && bytes[i + 2] === 0xB6
+                && bytes[i + 3] === 0x75);
+            t.ok('the init segment found', cluster > 0, cluster);
+            sockets[0].dispatchEvent(new MessageEvent('message', {data: bytes.slice(0, cluster).buffer}));
+            const video = card.video;
+            t.ok('the size known, no frame', await until(() => video.videoWidth === 64
+                && video.readyState === HTMLMediaElement.HAVE_METADATA, 3000), [video.videoWidth, video.readyState]);
+            tool(card, 'screenshot').click();
+            t.ok('saved', await until(() => downloads.length === 1, 5000), [downloads, notices]);
+            t.ok('the frame from the server, not a black one', isServerFrame(await savedFile(downloads[0])),
+                await savedFile(downloads[0]));
+            check(t, 'of the same stream', posterSigns(), ['/api/webrtc/ws?poster=cam']);
+            t.ok('no notice', notices.length === 0, notices);
+        },
+    },
+
+    'snapshot: a frame of an earlier connection or stream, or one under a final error, is not saved: the server\'s is': {
+        run: async t => {
+            // go2rtc's mjpeg frames: a JPEG's start and end markers around a number
+            const jpeg = n => new Uint8Array([0xff, 0xd8, n, 0xff, 0xd9]).buffer;
+            const bytes = async blob => blob ? [...new Uint8Array(await blob.arrayBuffer())] : null;
+            const card = make({streams: [{url: 'cam_hd'}, {url: 'cam_sd'}, {url: 'cam_ld', mode: 'mse'}],
+                mode: 'mjpeg', muted: true});
+            t.ok('HD: mjpeg asked for', await until(() => openSockets() === 1 && asked('mjpeg') === 1, 3000));
+            sendData(card, jpeg(1));
+            t.ok('HD: its frame in the poster', await until(() => card.video.poster.startsWith('data:image/jpeg'),
+                1000));
+            const hdFrame = card.video.poster;
+
+            // a reconnect of the same stream keeps its last frame in the poster till the next connection draws one
+            tool(card, 'reconnect').click();
+            t.ok('HD again: mjpeg asked for', await until(() => sockets.length === 2 && openSockets() === 1
+                && asked('mjpeg') === 2, 3000), [sockets.length, asked('mjpeg')]);
+            t.ok('HD again: the last connection\'s frame still in the poster', card.video.poster === hdFrame);
+            tool(card, 'screenshot').click();
+            t.ok('HD again before its first frame: saved', await until(() => downloads.length === 1, 5000),
+                [downloads, notices]);
+            t.ok('HD again before its first frame: the server\'s frame, not the last connection\'s',
+                isServerFrame(await savedFile(downloads[0])), await savedFile(downloads[0]));
+            t.ok('HD again before its first frame: of HD', posterSigns().at(-1) === '/api/webrtc/ws?poster=cam_hd',
+                posterSigns());
+
+            // a switch takes HD's frame out: SD's mjpeg has yet to draw its first
+            switchTo(t, card, 1);
+            t.ok('SD: mjpeg asked for', await until(() => sockets.length === 3 && openSockets() === 1
+                && asked('mjpeg') === 3, 3000), [sockets.length, asked('mjpeg')]);
+            t.ok('SD: HD\'s frame gone', !card.video.getAttribute('poster'));
+            tool(card, 'screenshot').click();
+            t.ok('SD before its first frame: saved', await until(() => downloads.length === 2, 5000),
+                [downloads, notices]);
+            t.ok('SD before its first frame: the server\'s frame', isServerFrame(await savedFile(downloads[1])),
+                await savedFile(downloads[1]));
+            t.ok('SD before its first frame: of SD', posterSigns().at(-1) === '/api/webrtc/ws?poster=cam_sd',
+                posterSigns());
+
+            sendData(card, jpeg(2));
+            t.ok('SD: its frame in the poster', await until(() => card.video.poster.startsWith('data:image/jpeg'),
+                1000));
+            tool(card, 'screenshot').click();
+            t.ok('SD\'s frame: saved', await until(() => downloads.length === 3, 3000), downloads);
+            check(t, 'SD\'s frame: as it came', await bytes(downloads[2].blob), [...new Uint8Array(jpeg(2))]);
+            t.ok('SD\'s frame: nothing asked from the server', posterSigns().length === 2, posterSigns());
+
+            sockets[2].reply({type: 'error', value: 'mjpeg: codecs not matched'});
+            t.ok('SD: a final error', await until(() => card.streamFailed, 1000));
+            t.ok('SD: its last frame still in the poster', card.video.poster.startsWith('data:image/jpeg'));
+            tool(card, 'screenshot').click();
+            t.ok('final error: saved', await until(() => downloads.length === 4, 5000), [downloads, notices]);
+            t.ok('final error: the server\'s frame', isServerFrame(await savedFile(downloads[3])),
+                await savedFile(downloads[3]));
+            t.ok('final error: of SD', posterSigns().at(-1) === '/api/webrtc/ws?poster=cam_sd', posterSigns());
+
+            // a stream that never draws into the poster: the switch takes SD's last frame out all the same
+            switchTo(t, card, 2);
+            t.ok('LD: MSE asked for', await until(() => sockets.length === 4 && openSockets() === 1
+                && asked('mse') === 1, 3000), [sockets.length, asked('mse')]);
+            t.ok('LD: SD\'s frame gone', !card.video.getAttribute('poster'));
+            tool(card, 'screenshot').click();
+            t.ok('LD: saved', await until(() => downloads.length === 5, 5000), [downloads, notices]);
+            t.ok('LD: the server\'s frame', isServerFrame(await savedFile(downloads[4])), await savedFile(downloads[4]));
+            t.ok('LD: of LD', posterSigns().at(-1) === '/api/webrtc/ws?poster=cam_ld', posterSigns());
+            t.ok('no notice: every frame of the stream on screen', notices.length === 0, notices);
+        },
+    },
+
+    'snapshot: refused (403), empty, not a JPEG, a server error, no signature, too slow: a notice says which, nothing saved': {
+        options: {lang: 'en'},
+        run: async t => {
+            const noFrame = 'Snapshot unavailable: no frame to save yet';
+            const timeout = 'Snapshot unavailable: the server sent no frame within 30 s';
+            const shortTimeout = card => { card.SNAPSHOT_TIMEOUT = 1000; };
+            const cases = [
+                ['deny_cam', 'Snapshot unavailable: your user may not get a frame of this stream from the server'],
+                ['empty_cam', noFrame],
+                ['text_cam', noFrame],
+                // labelled image/jpeg, yet its bytes are not a JPEG's (no FF D8): only the bytes count
+                ['bad_cam', noFrame],
+                ['fail_cam', noFrame],
+                ['cam', noFrame, () => { stand.signFail = 1; }],
+                // no answer at all within the timeout
+                ['slow_cam', timeout, shortTimeout],
+                // the answer's headers come, its body stalls halfway: the timeout ends the body's wait too
+                ['trickle_cam', timeout, shortTimeout],
+                // Home Assistant's connection down: the signature never comes, and its wait is part of the timeout
+                ['unsigned_cam', timeout, card => {
+                    shortTimeout(card);
+                    stand.signHang = 1;
+                }],
+            ];
+            const fetches = watchPosterFetches();
+            try {
+                for (const [name, expected, setup] of cases) {
+                    const card = make({url: name, mode: 'mse', muted: true});
+                    // the stream signed and connected: the next signature asked is the snapshot's
+                    t.ok(`${name}: socket open`, await until(() => card.ws && card.ws.readyState === WebSocket.OPEN,
+                        3000));
+                    if (setup) setup(card);
+                    notices.length = 0;
+                    const started = performance.now();
+                    tool(card, 'screenshot').click();
+                    t.ok(`${name}: a notice`, await until(() => notices.length > 0, 5000), notices);
+                    const waited = performance.now() - started;
+                    check(t, `${name}: says why`, notices, [expected]);
+                    t.ok(`${name}: nothing saved`, downloads.length === 0, downloads);
+                    t.ok(`${name}: no longer busy`, tool(card, 'screenshot').disabled === false
+                        && !tool(card, 'screenshot').hasAttribute('aria-busy'));
+                    const requests = fetches.list.filter(request => request.path.includes(`poster=${name}&`));
+                    if (expected === timeout) {
+                        t.ok(`${name}: given up after SNAPSHOT_TIMEOUT`, waited >= 950 && waited < 2500,
+                            Math.round(waited));
+                    }
+                    if (name === 'slow_cam' || name === 'trickle_cam') {
+                        t.ok(`${name}: the request aborted`, requests.length === 1 && requests[0].signal
+                            && requests[0].signal.aborted, requests.map(request => String(request.signal)));
+                        t.ok(`${name}: ${name === 'slow_cam' ? 'before' : 'after'} the answer's headers came`,
+                            requests.length === 1 && requests[0].answered === (name === 'trickle_cam'),
+                            requests.map(request => request.answered));
+                        // the stand answers (or ends the body) after SNAPSHOT_SLOW_SECONDS (3 s, run.py): that frame
+                        // comes too late
+                        await sleep(Math.max(0, started + 4000 - performance.now()));
+                        t.ok(`${name}: nothing saved later either`, downloads.length === 0 && notices.length === 1,
+                            [downloads, notices]);
+                    }
+                    if (name === 'unsigned_cam') {
+                        t.ok(`${name}: nothing fetched`, requests.length === 0, fetches.list.map(r => r.path));
+                    }
+                    card.remove();
+                }
+            } finally {
+                fetches.restore();
+            }
+        },
+    },
+
+    'snapshot: busy while the server answers: a second press does nothing; a switch or a removal meanwhile still saves': {
+        run: async t => {
+            const card = make({streams: [{url: 'slow_cam'}, {url: 'cam2'}], mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            const button = () => tool(card, 'screenshot');
+            const width = button().getBoundingClientRect().width;
+            t.ok('idle: not busy', !button().hasAttribute('aria-busy'));
+            const focus = () => card.shadowRoot.activeElement;
+            button().focus();
+            tool(card, 'screenshot').click();
+            t.ok('busy: disabled, aria-busy', await until(() => button().disabled === true, 1000)
+                && button().getAttribute('aria-busy') === 'true',
+                [button().disabled, button().getAttribute('aria-busy')]);
+            t.ok('busy: the bar keeps its layout', !button().hidden
+                && button().getBoundingClientRect().width === width);
+            // a neighbour with the focus would take a second press of Enter
+            t.ok('busy: the focus not handed to another tool', !focus() || focus() === button(),
+                focus() && focus().dataset.action);
+            button().click();
+            clickIcon(card, 'screenshot');
+            await card.saveScreenshot();
+            await sleep(300);
+            t.ok('a second press asks nothing', posterSigns().length === 1, posterSigns());
+
+            switchTo(t, card, 1);
+            t.ok('switched: the next stream connects', await until(() => sockets.length === 2 && openSockets() === 1,
+                3000), sockets.length);
+            t.ok('switched: still busy', button().disabled === true && button().getAttribute('aria-busy') === 'true');
+            t.ok('saved after the switch', await until(() => downloads.length === 1, 6000), [downloads, notices]);
+            t.ok('the frame from the server', isServerFrame(await savedFile(downloads[0])));
+            t.ok('busy over: enabled, not busy', button().disabled === false && !button().hasAttribute('aria-busy'));
+            t.ok('busy over: the focus back on Snapshot', focus() === button(), focus() && focus().dataset.action);
+            t.ok('no notice: the frame is of the stream shown at the press', notices.length === 0, notices);
+            t.ok('the next stream untouched', openSockets() === 1 && sockets.at(-1).url.includes('url=cam2'),
+                sockets.map(s => s.url));
+
+            const removed = make({url: 'slow_cam2', mode: 'mse', muted: true});
+            t.ok('removed: socket open', await until(() => openSockets() === 2, 3000));
+            tool(removed, 'screenshot').click();
+            t.ok('removed: busy', await until(() => tool(removed, 'screenshot').disabled === true, 1000));
+            removed.remove();
+            t.ok('removed: still saved', await until(() => downloads.length === 2, 6000), [downloads, notices]);
+            t.ok('removed: the frame from the server', isServerFrame(await savedFile(downloads[1])));
+            t.ok('removed: busy over', tool(removed, 'screenshot').disabled === false
+                && !tool(removed, 'screenshot').hasAttribute('aria-busy'));
+        },
+    },
+
+    'snapshot: pressed in the "more" menu of a narrow card: "more" pulses while the server answers': {
+        run: async t => {
+            document.getElementById('stage').style.width = '120px';
+            const card = make({url: 'slow_cam', mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            const more = () => q(card, '.tools .more');
+            const menu = () => q(card, '.more-menu');
+            const animation = () => getComputedStyle(more().querySelector('ha-icon')).animationName;
+            t.ok('Snapshot behind "more"', await until(() => !more().hidden
+                && menu().contains(tool(card, 'screenshot')), 2000), more().hidden);
+            t.ok('idle: "more" does not pulse', animation() === 'none', animation());
+            more().click();
+            t.ok('the menu open', menu().classList.contains('open'));
+            tool(card, 'screenshot').click();
+            t.ok('the press closed the menu', !menu().classList.contains('open'));
+            t.ok('busy', await until(() => tool(card, 'screenshot').getAttribute('aria-busy') === 'true', 1000));
+            t.ok('busy: "more" pulses', await until(() => animation() === 'aic-blink', 1000), animation());
+            t.ok('saved', await until(() => downloads.length === 1, 6000), [downloads, notices]);
+            t.ok('busy over: "more" does not pulse', await until(() => animation() === 'none', 1000), animation());
+        },
+    },
+
+    'snapshot: with `server` nothing is asked from the server: dimmed on an iframe, no frame yet says so': {
+        options: {lang: 'en'},
+        run: async t => {
+            const card = make({streams: [{iframe: FRAME}, {url: 'cam'}], server: 'http://go2rtc.test:1984',
+                mode: 'mse', muted: true});
+            t.ok('iframe: frame shown', await until(() => frames(card) === 1));
+            t.ok('iframe: snapshot dimmed', tool(card, 'screenshot').disabled === true);
+            clickIcon(card, 'screenshot');
+            await sleep(300);
+            t.ok('iframe: the click ignored', downloads.length === 0 && notices.length === 0, [downloads, notices]);
+            switchTo(t, card, 1);
+            t.ok('go2rtc: socket open', await until(() => openSockets() === 1, 3000));
+            t.ok('go2rtc: enabled, for the frame it will show', tool(card, 'screenshot').disabled === false);
+            tool(card, 'screenshot').click();
+            t.ok('go2rtc: a notice', await until(() => notices.length > 0, 3000), notices);
+            check(t, 'go2rtc: no frame yet', notices, ['Snapshot unavailable: no frame to save yet']);
+            t.ok('nothing asked from the server', posterSigns().length === 0 && posterFetches().length === 0,
+                [posterSigns(), posterFetches()]);
+            t.ok('nothing saved', downloads.length === 0, downloads);
+        },
+    },
+
+    'snapshot: a card with only iframe and hls streams: dimmed on the iframe as before, the hls frame saved': {
+        run: async t => {
+            const card = make({streams: [{iframe: FRAME}, {hls: live(), hls_engine: 'hlsjs'}], muted: true});
+            t.ok('iframe: frame shown', await until(() => frames(card) === 1));
+            t.ok('iframe: snapshot dimmed', tool(card, 'screenshot').disabled === true);
+            clickIcon(card, 'screenshot');
+            await sleep(300);
+            t.ok('iframe: the click ignored', downloads.length === 0 && notices.length === 0, [downloads, notices]);
+            switchTo(t, card, 1);
+            t.ok('hls: plays with hls.js', await until(() => playsWith(card, 'hlsjs')), card.statusLog);
+            t.ok('hls: enabled', tool(card, 'screenshot').disabled === false);
+            tool(card, 'screenshot').click();
+            t.ok('hls: saved', await until(() => downloads.length === 1, 3000), downloads);
+            const file = await savedFile(downloads[0]);
+            t.ok('hls: the frame on screen', file && file.jpeg && file.size === '320x180', file);
+            t.ok('nothing asked from the server', posterSigns().length === 0, posterSigns());
+            t.ok('no notice', notices.length === 0, notices);
+        },
+    },
+
+    'snapshot: the saved file\'s blob: address is revoked only later, not before 10 s': {
+        run: async t => {
+            const card = make({url: 'cam', mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            // the timers set as the file is saved: one of them revokes its address
+            const timers = [];
+            const setTimer = window.setTimeout;
+            window.setTimeout = (fn, ms, ...args) => {
+                timers.push({fn, ms, at: performance.now()});
+                return setTimer(fn, ms, ...args);
+            };
+            try {
+                tool(card, 'screenshot').click();
+                t.ok('saved', await until(() => downloads.length === 1, 5000), [downloads, notices]);
+            } finally {
+                window.setTimeout = setTimer;
+            }
+            const {href, at, blob} = downloads[0];
+            const scheduled = timers.filter(timer => Math.abs(timer.at - at) < 5 && timer.ms >= 10000);
+            check(t, 'a timer of 60 s set at the click', scheduled.map(timer => timer.ms), [60000]);
+            await sleep(Math.max(0, at + 10500 - performance.now()));
+            t.ok('not revoked within 10 s', !revoked.some(entry => entry.url === href), revoked);
+            const fetched = await fetch(href).then(response => response.blob()).catch(e => String(e));
+            t.ok('still readable after 10 s', fetched instanceof Blob && fetched.size === blob.size,
+                fetched instanceof Blob ? fetched.size : fetched);
+            // the minute not waited out: that timer's own callback, run now, is what lets the address go
+            if (scheduled.length === 1) scheduled[0].fn();
+            t.ok('that timer revokes it', revoked.some(entry => entry.url === href), revoked);
+            const gone = await fetch(href).then(() => 'still readable').catch(() => 'gone');
+            t.ok('unreadable once revoked', gone === 'gone', gone);
         },
     },
 

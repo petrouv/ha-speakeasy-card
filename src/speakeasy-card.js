@@ -9,7 +9,7 @@ import {DigitalPTZ} from '../vendor/digital-ptz.js';
 import {HLS_ENGINES, HlsPlayer, IS_CHROMIUM, isPlaylistUrl} from './hls-player.js';
 import {IframeEmbed, isHttpsUrl} from './iframe-embed.js';
 
-const VERSION = '0.3.1';
+const VERSION = '0.4.0';
 
 /**
  * UI strings. English is the fallback; the language follows the Home Assistant
@@ -64,7 +64,6 @@ const STRINGS = {
         recordStopOffline: 'Recording not stopped: no connection to Home Assistant; try again',
         recordSaved: 'Recording saved: ',
         recordWhere: 'Find it in Media → ',
-        recordOpen: 'Open',
         recordFailed: 'Recording failed: ',
         recordNoData: 'Recording failed: the file could not be saved',
         recordDataKept: 'Recording not saved yet: its data is kept, and saving is tried again when Home Assistant restarts or the integration reloads, if the recordings folder is unchanged',
@@ -101,6 +100,10 @@ const STRINGS = {
         signRetry: 'Home Assistant is unavailable, retrying',
         paused: 'Paused',
         screenshotBlocked: 'Snapshot unavailable: the browser does not let the card save this stream\'s picture',
+        snapshotFrom: 'Snapshot from stream ',
+        snapshotDenied: 'Snapshot unavailable: your user may not get a frame of this stream from the server',
+        snapshotTimeout: 'Snapshot unavailable: the server sent no frame within 30 s',
+        snapshotNoFrame: 'Snapshot unavailable: no frame to save yet',
     },
     ru: {
         talk: 'Говорить',
@@ -150,7 +153,6 @@ const STRINGS = {
         recordStopOffline: 'Запись не остановлена: нет связи с Home Assistant; попробуйте ещё раз',
         recordSaved: 'Запись сохранена: ',
         recordWhere: 'Файл в Медиа → ',
-        recordOpen: 'Открыть',
         recordFailed: 'Не удалось записать: ',
         recordNoData: 'Не удалось записать: файл не сохранился',
         recordDataKept: 'Запись пока не сохранена: данные остались, сохранение повторится при перезапуске Home Assistant или перезагрузке интеграции, если папка записей не изменится',
@@ -187,6 +189,10 @@ const STRINGS = {
         signRetry: 'Home Assistant недоступен, повторная попытка',
         paused: 'Пауза',
         screenshotBlocked: 'Снимок недоступен: браузер не даёт карточке сохранить кадр этого потока',
+        snapshotFrom: 'Снимок с потока ',
+        snapshotDenied: 'Снимок недоступен: у вашего пользователя нет прав получить кадр этого потока с сервера',
+        snapshotTimeout: 'Снимок недоступен: сервер не прислал кадр за 30 с',
+        snapshotNoFrame: 'Снимок недоступен: кадра пока нет',
     },
 };
 
@@ -210,8 +216,26 @@ const HLS_BADGES = {native: 'NATIVE HLS', hlsjs: 'HLS.JS'};
  */
 const SPINNERLESS_MODES = ['error', 'IMG', 'MJPEG', 'MP4', 'IFRAME', 'paused'];
 
-/** Toolbar actions that act on the card's own <video>: a provider frame has its own controls instead. */
+/**
+ * Toolbar actions that act on the card's own <video>: a provider frame has its own controls instead. Snapshot
+ * stays usable over a frame when the card has a go2rtc stream to take a frame from on the server
+ * (unavailableTools).
+ */
 const VIDEO_TOOLS = ['play', 'volume', 'screenshot', 'info', 'pip', 'fullscreen'];
+
+/**
+ * How long (ms) a snapshot waits for a frame from the server (serverFrame), the signature included: the WebRTC
+ * Camera integration has taken up to 24 s to answer, waking a camera that sleeps. Overridable per card
+ * (`SNAPSHOT_TIMEOUT`), like upstream's RECONNECT_TIMEOUT.
+ */
+const SNAPSHOT_TIMEOUT = 30000;
+
+/**
+ * How long (ms) the blob: URL of a saved file lives after its download's click (downloadBlob). The companion app on
+ * Android fetches it asynchronously after the click (Home Assistant's own frontend waits 10 s there); a revoke
+ * before that would leave an empty file, a later one only holds the picture's memory a while longer.
+ */
+const DOWNLOAD_URL_LIFETIME = 60000;
 
 /**
  * Default `media`: VideoRTC's own default, fixed here because this.media later holds the current stream's value,
@@ -398,9 +422,54 @@ const mediaFolder = mediaContentId => {
     return parts.join('/');
 };
 
-/** True inside the Home Assistant companion app, where `<a download>` may do nothing. */
-const inCompanionApp = () => !!(window.externalApp
-    || (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.externalBus));
+/** File name of a snapshot taken now: `snapshot_<UTC yyyymmddThhmmss>.jpeg`. */
+const snapshotName = () => `snapshot_${new Date().toISOString().substring(0, 19).replace(/[-:]/g, '')}.jpeg`;
+
+/**
+ * Save the file at `url` on this device as `name`: an `<a download>` click, as Home Assistant's own frontend saves a
+ * camera snapshot (fileDownload()). The companion apps take that too: iOS 17+ shows a download sheet, then the
+ * share sheet; Android's DownloadManager saves to Downloads. window.open() saves nothing in either app (of a data:
+ * or blob: URL it does nothing at all). A URL of another origin would only be opened: a browser keeps `download`
+ * for its own.
+ * @param {string} url
+ * @param {string} name
+ */
+const downloadURL = (url, name) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    // in the document while clicked, as fileDownload() does: the form the companion apps' web views are known to take
+    a.style.display = 'none';
+    document.body.append(a);
+    a.click();
+    a.remove();
+};
+
+/**
+ * Save a file on this device as `name`: its blob: URL through downloadURL(), let go of only DOWNLOAD_URL_LIFETIME
+ * later.
+ * @param {Blob} blob
+ * @param {string} name
+ */
+const downloadBlob = (blob, name) => {
+    const url = URL.createObjectURL(blob);
+    downloadURL(url, name);
+    setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME);
+};
+
+/**
+ * The bytes of a base64 `data:` URL (a canvas's toDataURL(), go2rtc's mjpeg / mp4 frames) as a Blob of its type.
+ * Decoded here rather than fetched: a Content-Security-Policy may leave `data:` out of `connect-src`.
+ * @param {string} url
+ * @returns {Blob}
+ */
+const dataUrlBlob = url => {
+    const comma = url.indexOf(',');
+    const bytes = atob(url.slice(comma + 1));
+    const array = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) array[i] = bytes.charCodeAt(i);
+    return new Blob([array], {type: url.slice(5, comma).split(';')[0]});
+};
 
 /** PTZ buttons of the camera bar, in display order: [config path, icon]. */
 const PTZ_BAR_BUTTONS = [
@@ -480,6 +549,13 @@ class SpeakeasyCard extends VideoRTCExt {
         /** [internal] delayed unsubscribeRecordings() after the card left the DOM. */
         this._unsubTimer = 0;
         /**
+         * How long a snapshot waits for a frame from the server, in ms (SNAPSHOT_TIMEOUT).
+         * @type {number}
+         */
+        this.SNAPSHOT_TIMEOUT = SNAPSHOT_TIMEOUT;
+        /** [internal] a frame from the server is on its way (saveScreenshot): Snapshot is busy till it ends. */
+        this._snapshotBusy = false;
+        /**
          * Player of `hls` streams and of go2rtc's HLS (`mode: hls`), created with the first one (it needs
          * this.video); `engine` tells which engine plays.
          * @type {?HlsPlayer}
@@ -532,8 +608,21 @@ class SpeakeasyCard extends VideoRTCExt {
          */
         this._posterMode = false;
         /**
+         * [internal] the poster as this connection's mjpeg / mp4 started (onmjpeg / onmp4): until its first frame
+         * replaces it, a frame there is an earlier connection's of the same stream, not one to save (posterFrame).
+         * @type {?string}
+         */
+        this._posterBefore = null;
+        /**
+         * [internal] frameSourceKey() of the go2rtc stream whose mjpeg / mp4 frames the poster may hold (onmjpeg /
+         * onmp4), until a switch to another one takes its last frame out (dropOtherStreamFrame()).
+         * @type {?string}
+         */
+        this._posterSource = null;
+        /**
          * [internal] the paused frame freezeFrame() drew into the poster before the stream's source went: the
-         * poster attribute it set and the one it replaced, until the stream starts again (thawFrame()).
+         * poster attribute it set and the one it replaced, until the stream starts again (thawFrame()). For go2rtc's
+         * mjpeg / mp4, whose frame was in the poster already, `before` is that frame: nothing to put back.
          * @type {?{frame: string, before: ?string}}
          */
         this._frozenPoster = null;
@@ -721,6 +810,17 @@ class SpeakeasyCard extends VideoRTCExt {
         const c = this.config;
         const engines = this.hlsEngines === undefined ? null : [].concat(this.hlsEngines);
         return JSON.stringify([c.url, c.entity, c.iframe, c.hls, engines, this.mode, this.media, c.server]);
+    }
+
+    /**
+     * The go2rtc stream the current stream shows (`url` / `entity` on `server`): whose picture its mjpeg / mp4
+     * frames are. Unlike streamSourceKey() not the way it connects (`mode`, `media`, which onopen() may narrow for
+     * one connect): another mode of the same stream draws the same camera.
+     * @returns {string}
+     */
+    frameSourceKey() {
+        const c = this.config;
+        return JSON.stringify([c.url, c.entity, c.server]);
     }
 
     /**
@@ -1458,8 +1558,8 @@ class SpeakeasyCard extends VideoRTCExt {
         if (this.config.iframe || this.config.hls) {
             // only a remote poster (a URL) applies to these streams. A go2rtc poster (a stream name) is signed on
             // every go2rtc connect: the last one would stay on a stream it does not show, and a card without
-            // go2rtc streams has nothing to sign it with. A remote one is set again because a go2rtc stream in
-            // mjpeg/mp4 mode replaces it with its last frame (a data: URL saveScreenshot would fall back to).
+            // go2rtc streams has nothing to sign it with. A remote one is set again over anything else left there
+            // (the switch itself takes a go2rtc mjpeg/mp4 frame out: dropOtherStreamFrame()).
             // Not over the frame a stream the user's pause keeps stopped shows (freezeFrame(), the gate below)
             if (!this._frozenPoster) this.video.poster = this.config.poster_remote ? this.config.poster : '';
         }
@@ -1663,6 +1763,8 @@ class SpeakeasyCard extends VideoRTCExt {
         const keepStopped = this.userPaused && !!this.config && !this.config.iframe;
         if (keepStopped) this.freezeFrame();
         else this.thawFrame();
+        // a stream switch or a new source: config holds the new one by now
+        this.dropOtherStreamFrame();
         this.cancelConnect();
         // a hidden card or a stream switch drops the frame, so the provider's player stops downloading
         this.iframeEmbed.hide();
@@ -1852,16 +1954,23 @@ class SpeakeasyCard extends VideoRTCExt {
     /**
      * Keep the paused frame of a stream whose source goes (ondisconnect, the browser's own HLS in stopForPause()):
      * draw it into the poster, which the element shows once it has no source, as a JPEG that a snapshot of the
-     * paused card saves (saveScreenshot). Not for go2rtc's mjpeg / mp4, whose last frame is the poster already.
-     * Only a frame the page may read: a canvas the frame taints (the browser's own HLS from another origin)
-     * throws, and the picture goes as it would without this. A frame the browser drew as nothing (WebKit has
-     * done so with its own HLS) leaves the canvas transparent and is not kept either. The stream's next start puts
-     * the poster back (thawFrame()).
+     * paused card saves (saveScreenshot). go2rtc's mjpeg / mp4 have their last frame in the poster already: it is
+     * only marked as the paused one, which posterFrame would no longer take once ondisconnect() ends poster mode
+     * (a pause that spared a talk, then a hidden tab's teardown). Only a frame the page may read: a canvas the
+     * frame taints (the browser's own HLS from another origin) throws, and the picture goes as it would without
+     * this. A frame the browser drew as nothing (WebKit has done so with its own HLS) leaves the canvas
+     * transparent and is not kept either. The stream's next start puts the poster back (thawFrame()).
      * @returns {boolean} whether the poster shows the frame now
      */
     freezeFrame() {
         if (this._frozenPoster) return true;
         const video = this.video;
+        if (this._posterMode && video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+            const frame = this.posterFrame;
+            if (!frame) return false;
+            this._frozenPoster = {frame, before: frame};
+            return true;
+        }
         if (this._posterMode || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA
             || !video.videoWidth || !video.videoHeight) return false;
         try {
@@ -1882,16 +1991,38 @@ class SpeakeasyCard extends VideoRTCExt {
 
     /**
      * Put back the poster freezeFrame() replaced, as the stream starts again (ondisconnect). Not over one set
-     * since (a new `poster` in setConfig): that one stays.
+     * since (a new `poster` in setConfig): that one stays. A go2rtc mjpeg / mp4 frame it only marked replaced
+     * nothing: it stays until the next frame, as their last frame does on any stop of the same stream (a switch to
+     * another takes it out: dropOtherStreamFrame()).
      */
     thawFrame() {
         const frozen = this._frozenPoster;
         if (!frozen) return;
         this._frozenPoster = null;
         const video = this.video;
-        if (video.getAttribute('poster') !== frozen.frame) return;
+        if (video.getAttribute('poster') !== frozen.frame || frozen.before === frozen.frame) return;
         if (frozen.before === null) video.removeAttribute('poster');
         else video.setAttribute('poster', frozen.before);
+    }
+
+    /**
+     * Take the last go2rtc mjpeg / mp4 frame out of the poster once the card shows another stream (ondisconnect,
+     * after a stream switch or a new source in setConfig changed frameSourceKey()): it is no picture of that one,
+     * yet it would stay until that stream's first frame, and for as long as one that draws none there (MSE,
+     * WebRTC, HLS, a provider frame) plays. Also the frame the user's pause kept: the switch ends that pause. The
+     * configured poster comes back: a remote one at once, a go2rtc one once the new connect has signed it
+     * (onconnect), none otherwise. A reconnect of the same stream (Reload stream, upstream's reconnect, play after
+     * the pause stopped it, another `mode` of it) keeps the frame till its next: it is a picture of that stream,
+     * which posterFrame does not save.
+     */
+    dropOtherStreamFrame() {
+        const source = this._posterSource;
+        if (source === null || source === this.frameSourceKey()) return;
+        this._posterSource = null;
+        // no frame there: none yet (the configured poster stays, a signed go2rtc one too), or gone already (a new
+        // `poster` in setConfig, a remote one renderMain set again, a go2rtc one a reconnect signed over it)
+        if (!(this.video.getAttribute('poster') || '').startsWith('data:')) return;
+        this.video.poster = this.config.poster_remote ? this.config.poster : '';
     }
 
     /**
@@ -2074,10 +2205,11 @@ class SpeakeasyCard extends VideoRTCExt {
     }
 
     /**
-     * Whether a frame of the current stream can be saved as a snapshot: never from a provider frame (another
+     * Whether the frame on screen can be read for a snapshot (screenFrame()): never from a provider frame (another
      * origin's document), from an `hls` stream only when its engine leaves the canvas readable, always from
      * go2rtc (same origin as Home Assistant), its HLS too: the player sees that playlist only as a `data:` URL,
-     * whose origin it cannot vouch for, yet the segments come from Home Assistant.
+     * whose origin it cannot vouch for, yet the segments come from Home Assistant. Where it cannot, a snapshot
+     * comes from the server (snapshotSource).
      * @returns {boolean}
      */
     get canScreenshot() {
@@ -2087,20 +2219,45 @@ class SpeakeasyCard extends VideoRTCExt {
     }
 
     /**
+     * The go2rtc stream a snapshot takes a frame of on the server when the screen has none to save (serverFrame()):
+     * the shown stream if it is a go2rtc one, else the card's first go2rtc stream (the one Record records), as its
+     * index and the `poster` the WebRTC Camera integration takes for it. Null without a go2rtc stream, and with
+     * `server`: the integration answers a `poster` from its own go2rtc whatever `server` says, so the frame could
+     * be of another camera. Not checked: whether this user may have the frame (WebRTC Camera 3.7.0 refuses a user
+     * who is not an administrator anything but `camera.*` and `image.*` posters); the card cannot know, so it asks
+     * and says what came back.
+     * @returns {?{index: number, poster: string}}
+     */
+    get snapshotSource() {
+        if (this.config.server) return null;
+        const streams = this.config.streams;
+        const go2rtc = stream => !!(stream && (stream.url || stream.entity));
+        const index = go2rtc(streams[this.streamID]) ? this.streamID : streams.findIndex(go2rtc);
+        if (index < 0) return null;
+        const stream = streams[index];
+        // a `url` trimmed, as recordSource keeps it
+        return {index, poster: stream.entity || String(stream.url).trim()};
+    }
+
+    /**
      * Toolbar actions the current stream cannot serve. Record is never among them: it records the first go2rtc
-     * stream (or `record_url`) whatever is shown, and updateRecordButton() decides whether it exists.
+     * stream (or `record_url`) whatever is shown, and updateRecordButton() decides whether it exists. Nor is
+     * Snapshot while the card has a go2rtc stream to take a frame from on the server (snapshotSource), even over a
+     * provider frame: it is dimmed only when neither the screen nor the server can give one.
      * @returns {Set<string>}
      */
     get unavailableTools() {
+        const snapshot = this.canScreenshot || !!this.snapshotSource;
         if (this.iframeEmbed.active) {
             const tools = new Set(VIDEO_TOOLS);
             // the way out of a fullscreen or picture-in-picture entered on an earlier stream stays usable;
             // fullscreenchange and leavepictureinpicture disable it once that has ended
             if (this.inFullscreen) tools.delete('fullscreen');
             if (this.inPictureInPicture) tools.delete('pip');
+            if (snapshot) tools.delete('screenshot');
             return tools;
         }
-        return new Set(this.canScreenshot ? [] : ['screenshot']);
+        return new Set(snapshot ? [] : ['screenshot']);
     }
 
     /**
@@ -2119,17 +2276,24 @@ class SpeakeasyCard extends VideoRTCExt {
     /**
      * Disable the tools the current stream cannot serve and enable the others. Really `disabled` (out of the tab
      * order, no keyboard activation), not just dimmed; dimmed, not hidden, so the bar keeps its width. Runs
-     * whenever the stream, or the engine of an `hls` stream, changes, and after every render.
+     * whenever the stream, or the engine of an `hls` stream, changes, after every render, and as a snapshot from
+     * the server starts and ends: Snapshot is disabled and `aria-busy` meanwhile, so a second press does nothing.
      */
     updateStreamTools() {
         const unavailable = this.unavailableTools;
         const focused = this.shadowRoot && this.shadowRoot.activeElement;
         for (const action of VIDEO_TOOLS) {
             const button = this.querySelector(`.controls [data-action="${action}"]`); // in the bar or in "more"
-            if (button) button.disabled = unavailable.has(action);
+            if (!button) continue;
+            const busy = action === 'screenshot' && this._snapshotBusy;
+            button.disabled = unavailable.has(action) || busy;
+            if (busy) button.setAttribute('aria-busy', 'true');
+            else button.removeAttribute('aria-busy');
         }
-        // a disabled button drops the focus to <body>: a keyboard user would lose their place in the bar
-        if (focused && focused.disabled) this.focusNeighbour(focused);
+        // a disabled button drops the focus to <body>: a keyboard user would lose their place in the bar. Not a
+        // busy Snapshot: its neighbour would take the second press it is meant to ignore, and saveScreenshot()
+        // gives the focus back once it is done
+        if (focused && focused.disabled && !focused.hasAttribute('aria-busy')) this.focusNeighbour(focused);
         // the stats float over the picture, and a frame shows none of ours: an open panel would cover the
         // provider's player, with the info button disabled to close it
         if (unavailable.has('info')) this.toggleStats(false);
@@ -2363,7 +2527,10 @@ class SpeakeasyCard extends VideoRTCExt {
      * own), it is trying from now on.
      */
     onmjpeg() {
+        // a fallback from mp4 keeps that mode's frames as this connection's
+        if (!this._posterMode) this._posterBefore = this.video.getAttribute('poster');
         this._posterMode = true;
+        this._posterSource = this.frameSourceKey();
         if (!this._askedModes.includes('mjpeg')) this._askedModes.push('mjpeg');
         if (!this._pendingModes.includes('mjpeg')) this._pendingModes.push('mjpeg');
         super.onmjpeg();
@@ -2372,7 +2539,9 @@ class SpeakeasyCard extends VideoRTCExt {
 
     /** mp4: frames into the poster, the element never plays (playIntended) until WebRTC wins (onpcvideo). */
     onmp4() {
+        if (!this._posterMode) this._posterBefore = this.video.getAttribute('poster');
         this._posterMode = true;
+        this._posterSource = this.frameSourceKey();
         super.onmp4();
         this.updatePlayButton();
     }
@@ -3210,31 +3379,145 @@ class SpeakeasyCard extends VideoRTCExt {
         select.disabled = !options.length || state.state === 'unavailable';
     }
 
-    saveScreenshot() {
-        const a = document.createElement('a');
+    /**
+     * Snapshot: save the frame on screen (screenFrame()); where the screen has none to give (no frame yet, a final
+     * error, a poster from elsewhere, a provider frame, an `hls` canvas the browser will not let the card read),
+     * a frame from the server (serverFrame()) of the shown go2rtc stream, else of the card's first one, which a
+     * notice then names. Either is saved as a JPEG file on this device (downloadBlob()), named by the moment of
+     * the press. A frame from the server can take seconds: Snapshot is busy till it comes, and a press meanwhile
+     * does nothing. A card removed or a stream switched meanwhile still saves it: the user asked for it. When
+     * nothing can be saved, a notice says why.
+     * @returns {Promise<void>}
+     */
+    async saveScreenshot() {
+        if (this._snapshotBusy) return;
+        const name = snapshotName();
+        const source = this.snapshotSource;
+        // the badge's label of the stream it came from, when that is not the one on screen
+        const other = source && source.index !== this.streamID ? this.streamLabel(source.index) : null;
 
-        if (this.video.videoWidth && this.video.videoHeight) {
-            const canvas = document.createElement('canvas');
-            canvas.width = this.video.videoWidth;
-            canvas.height = this.video.videoHeight;
-            canvas.getContext('2d').drawImage(this.video, 0, 0, canvas.width, canvas.height);
+        let blocked = false;
+        if (this.canScreenshot) {
             try {
-                a.href = canvas.toDataURL('image/jpeg');
+                const frame = await this.screenFrame();
+                if (frame) {
+                    downloadBlob(frame, name);
+                    return;
+                }
             } catch (e) {
                 // a tainted canvas (SecurityError) that canScreenshot could not foresee: native HLS whose
                 // segments, or a redirect, lead to another origin
-                this.notify(this.t('screenshotBlocked'));
-                return;
+                blocked = e && e.name === 'SecurityError';
             }
-        } else if (this.video.poster && this.video.poster.startsWith('data:image/jpeg')) {
-            a.href = this.video.poster;
-        } else {
+        }
+        if (!source) {
+            this.notify(this.t(blocked ? 'screenshotBlocked' : 'snapshotNoFrame'));
             return;
         }
 
-        const ts = new Date().toISOString().substring(0, 19).replace(/[-:]/g, '');
-        a.download = `snapshot_${ts}.jpeg`;
-        a.click();
+        const selector = '.controls [data-action="screenshot"]';
+        // the focus the busy button drops (updateStreamTools) goes back to it when done, unless the user has put
+        // it somewhere else meanwhile
+        const focused = !!this.shadowRoot && this.shadowRoot.activeElement === this.querySelector(selector);
+        this._snapshotBusy = true;
+        this.updateStreamTools();
+        const frame = await this.serverFrame(source.poster);
+        this._snapshotBusy = false;
+        this.updateStreamTools();
+        const button = this.querySelector(selector);
+        const nowhere = !document.activeElement || document.activeElement === document.body;
+        if (focused && nowhere && button && !button.disabled) button.focus({preventScroll: true});
+        if (typeof frame === 'string') {
+            this.notify(this.t(frame));
+            return;
+        }
+        downloadBlob(frame, name);
+        if (other) this.notify(this.t('snapshotFrom') + other);
+    }
+
+    /**
+     * The frame on screen as a JPEG: the <video> frame at the stream's own resolution, else the stream's own frame
+     * in the poster (posterFrame). Null when the screen shows neither: an element with no frame decoded yet, a
+     * poster from a URL (not ours to read) or from before this stream's first frame, and anything after a final
+     * error (streamFailed), whose picture is no longer the stream's. An element that knows its size has no frame
+     * yet before HAVE_CURRENT_DATA (go2rtc's MSE gives the size with its init segment, then waits for the
+     * camera's key frame), and one the browser drew as nothing (WebKit has done so with its own HLS) leaves the
+     * canvas transparent: either would save a black file, as freezeFrame() would keep one. Rejects on a tainted
+     * canvas (SecurityError), which getImageData() and canvas.toBlob() throw.
+     * @returns {Promise<?Blob>}
+     */
+    async screenFrame() {
+        if (this.streamFailed) return null;
+        const video = this.video;
+        if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth && video.videoHeight) {
+            const canvas = document.createElement('canvas');
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            const context = canvas.getContext('2d');
+            context.drawImage(video, 0, 0, canvas.width, canvas.height);
+            if (context.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data[3]) {
+                return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg'));
+            }
+        }
+        const poster = this.posterFrame;
+        return poster ? dataUrlBlob(poster) : null;
+    }
+
+    /**
+     * The `data:image/jpeg` poster when it is the shown stream's own frame: the frame freezeFrame() kept on the
+     * user's pause, or the last one go2rtc's mjpeg / mp4 of this connection drew, also once a pause stopped them
+     * (a teardown under the pause ends poster mode, so freezeFrame() marks that frame as the kept one). Not one
+     * from before that connection's first frame (`_posterBefore`): a reconnect of the same stream keeps go2rtc's
+     * last frame in the poster (a switch to another takes it out, dropOtherStreamFrame()), so till then it is the
+     * previous connection's.
+     * @returns {?string}
+     */
+    get posterFrame() {
+        const poster = this.video.getAttribute('poster') || '';
+        if (!poster.startsWith('data:image/jpeg;base64,')) return null;
+        if (this._frozenPoster) return poster === this._frozenPoster.frame ? poster : null;
+        return this._posterMode && poster !== this._posterBefore ? poster : null;
+    }
+
+    /**
+     * A frame of a go2rtc stream from the server: the WebRTC Camera integration answers its signed
+     * `/api/webrtc/ws?poster=<stream name or entity>` with a JPEG from its own go2rtc, which can take seconds
+     * (go2rtc starts the camera's stream first, waking a camera that sleeps). On Home Assistant's own address, so
+     * the signature is all it needs. Only a body that starts as a JPEG (FF D8) is a frame: a source with nothing
+     * to give has answered 200 with an empty body. Given up SNAPSHOT_TIMEOUT after the call, the wait for the
+     * signature included: Home Assistant's connection may be down.
+     * @param {string} poster go2rtc stream name or entity id
+     * @returns {Promise<Blob|string>} the JPEG, or the key of the notice that says why there is none
+     */
+    async serverFrame(poster) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.SNAPSHOT_TIMEOUT);
+        const timedOut = new Promise(resolve => controller.signal.addEventListener('abort', resolve, {once: true}));
+        try {
+            const url = await Promise.race([this.signPath({poster}), timedOut]);
+            if (controller.signal.aborted) return 'snapshotTimeout';
+            const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
+            // WebRTC Camera 3.7.0 gives a user who is not an administrator only camera.* and image.* posters
+            if (response.status === 403) return 'snapshotDenied';
+            if (!response.ok) {
+                console.debug('speakeasy-card: no frame from the server: HTTP', response.status);
+                return 'snapshotNoFrame';
+            }
+            const blob = await response.blob();
+            const head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+            if (head[0] !== 0xFF || head[1] !== 0xD8) {
+                console.debug('speakeasy-card: no frame from the server: not a JPEG,', blob.size, 'bytes');
+                return 'snapshotNoFrame';
+            }
+            return blob.type === 'image/jpeg' ? blob : new Blob([blob], {type: 'image/jpeg'});
+        } catch (err) {
+            // the abort, also while the body was coming; else the network, or a signature Home Assistant refused
+            if (controller.signal.aborted) return 'snapshotTimeout';
+            console.debug('speakeasy-card: no frame from the server:', err);
+            return 'snapshotNoFrame';
+        } finally {
+            clearTimeout(timer);
+        }
     }
 
     /**
@@ -3621,13 +3904,13 @@ class SpeakeasyCard extends VideoRTCExt {
     }
 
     /**
-     * Save the finished file on this device, like saveScreenshot(). The companion app
-     * may ignore `<a download>`, so it gets a toast with a link instead.
+     * Save the finished file on this device as a snapshot is saved (downloadURL()), in a browser and in the
+     * companion apps alike: Home Assistant's address of it, which is on its own origin and carries its own
+     * signature, so the apps' download managers need no session. Not fetched into a blob first: a recording can be
+     * large. Where the address cannot be had, a notice says where the file is.
      * @param {{filename: string, media_content_id: string}} result
      */
     async downloadRecording(result) {
-        const folder = mediaFolder(result.media_content_id);
-        const saved = this.t('recordSaved') + result.filename + '. ' + this.t('recordWhere') + folder;
         let url;
         try {
             const media = await this.hass.callWS({
@@ -3638,22 +3921,11 @@ class SpeakeasyCard extends VideoRTCExt {
             url = this.hass.hassUrl(media.url);
         } catch (err) {
             console.warn('speakeasy-card: cannot resolve the recording:', err);
-            this.notify(saved);
+            const folder = mediaFolder(result.media_content_id);
+            this.notify(this.t('recordSaved') + result.filename + '. ' + this.t('recordWhere') + folder);
             return;
         }
-
-        if (inCompanionApp()) {
-            this.toast({
-                message: saved,
-                duration: 15000,
-                action: {text: this.t('recordOpen'), action: () => window.open(url, '_blank')},
-            });
-            return;
-        }
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = result.filename;
-        a.click();
+        downloadURL(url, result.filename);
     }
 
     renderCustomUI() {
@@ -3853,6 +4125,20 @@ class SpeakeasyCard extends VideoRTCExt {
                     cursor: default;
                     opacity: 0.6;
                 }
+                /* snapshot: a frame from the server may take seconds (saveScreenshot); meanwhile the button is
+                   disabled and pulses, less dimmed than a tool the stream cannot serve */
+                .btn.screenshot[aria-busy="true"] {
+                    opacity: 0.6;
+                }
+                .btn.screenshot[aria-busy="true"] ha-icon {
+                    animation: aic-blink 1s ease-in-out infinite alternate;
+                }
+                /* a busy tool behind "more" (a narrow card): the press closed the menu over it, so "more" pulses
+                   instead, or the press would seem to do nothing. Apart: Firefox before 121 has no :has() and would
+                   drop the whole selector list */
+                .controls:has(.more-menu .btn[aria-busy="true"]) .tools .more ha-icon {
+                    animation: aic-blink 1s ease-in-out infinite alternate;
+                }
                 /*
                  * Status tray: event badges and the recording timer, off the picture. Not part of the
                  * card: it slides out from under the card's bottom edge, its top tucked under the card's
@@ -4040,7 +4326,9 @@ class SpeakeasyCard extends VideoRTCExt {
                 @media (prefers-reduced-motion: reduce) {
                     .talk.active { animation: none; }
                     .controls ha-icon { transition: none; }
-                    .btn.record ha-icon, .rec-dot { animation: none !important; }
+                    .btn.record ha-icon, .btn.screenshot ha-icon, .btn.more ha-icon, .rec-dot {
+                        animation: none !important;
+                    }
                     .more-menu.open, .status-bar .indicator { animation: none; }
                     .status-bar { transition: none; }
                 }

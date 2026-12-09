@@ -91,9 +91,34 @@ window.hlsJsRequests = () => performance.getEntriesByType('resource')
     };
 })();
 
-// --- snapshots: record what saveScreenshot would download instead of navigating
+// --- downloads: record what the card would save instead of navigating: {href, name, blob, attached, at}, `blob`
+// the Blob behind a blob: address (URL.createObjectURL is watched for that), `attached` whether the link was in the
+// document while clicked, `at` the moment (performance.now()). `revoked` lists every address URL.revokeObjectURL let
+// go of, as {url, at}.
 window.downloads = [];
-HTMLAnchorElement.prototype.click = function () { downloads.push(this.href.slice(0, 30)); };
+window.revoked = [];
+(() => {
+    const blobs = new Map();
+    const create = URL.createObjectURL;
+    const revoke = URL.revokeObjectURL;
+    URL.createObjectURL = object => {
+        const url = create.call(URL, object);
+        if (object instanceof Blob) blobs.set(url, object);
+        return url;
+    };
+    URL.revokeObjectURL = url => {
+        revoked.push({url, at: performance.now()});
+        return revoke.call(URL, url);
+    };
+    HTMLAnchorElement.prototype.click = function () {
+        const blob = blobs.get(this.href) || null;
+        downloads.push({href: this.href, name: this.download, blob, attached: this.isConnected, at: performance.now()});
+    };
+})();
+
+// --- notifications: the messages of the toasts the card asks Home Assistant for (`hass-notification`), in order
+window.notices = [];
+window.addEventListener('hass-notification', ev => notices.push(ev.detail.message));
 
 // --- go2rtc stand-in: opens at once, records what the card sends, answers only `hls` (with window.hlsPlaylist).
 // A WebRTC offer stays unanswered: the peer connection stays pending, which is enough for a go2rtc stream.
@@ -149,9 +174,10 @@ customElements.define('ha-circular-progress', class extends HTMLElement {});
 // --- hass. `recorder` stands in for the Speakeasy integration (record protocol 1); set it before the first card.
 // `calls` records every callWS message. `auth/sign_path` settles a moment later, as over Home Assistant's socket:
 // the next `signFail` requests fail with `signError` (home-assistant-js-websocket's ERR_CONNECTION_LOST by
-// default), `signTimes` holds when each was asked, `signMaxInFlight` the most that overlapped.
+// default), the next `signHang` ones never settle (a connection that is down), `signTimes` holds when each was
+// asked, `signMaxInFlight` the most that overlapped.
 window.stand = {recorder: false, recordings: [], calls: [],
-    signFail: 0, signError: 3, signTimes: [], signInFlight: 0, signMaxInFlight: 0};
+    signFail: 0, signError: 3, signHang: 0, signTimes: [], signInFlight: 0, signMaxInFlight: 0};
 const configWithout = {components: []};
 const configWith = {components: ['speakeasy']};
 /**
@@ -169,6 +195,10 @@ window.makeHass = lang => ({
         stand.calls.push(msg);
         if (msg.type === 'auth/sign_path') {
             stand.signTimes.push(performance.now());
+            if (stand.signHang > 0) {
+                stand.signHang--;
+                return new Promise(() => {});
+            }
             stand.signMaxInFlight = Math.max(stand.signMaxInFlight, ++stand.signInFlight);
             const fail = stand.signFail > 0 && stand.signFail--;
             return new Promise((resolve, reject) => setTimeout(() => {

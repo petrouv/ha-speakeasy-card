@@ -43,7 +43,7 @@ Install "Speakeasy — Doorbell, Intercom & Camera Card" and reload the page. Wi
 [![Open your Home Assistant instance and show your dashboard resources.](https://my.home-assistant.io/badges/lovelace_resources.svg)](https://my.home-assistant.io/redirect/lovelace_resources/)
 
 ```yaml
-url: /local/speakeasy-card.js?v=0.3.1
+url: /local/speakeasy-card.js?v=0.4.0
 type: module
 ```
 
@@ -147,13 +147,20 @@ streams:
 |---|---|---|---|
 | Pause, sound, picture-in-picture, fullscreen, digital zoom | yes | yes | no: the provider's player has its own |
 | PTZ buttons over the video (`ptz`) | yes | yes | hidden, so they do not cover the player's controls; with `position: bar` they stay in the camera panel |
-| Snapshot | yes | with hls.js; with the browser's own HLS only for a playlist on Home Assistant's own address | no |
+| Snapshot | yes; with no frame on screen (none yet, an error), from the server | with hls.js; with the browser's own HLS only for a playlist on Home Assistant's own address; otherwise from the server | from the server, of the card's first go2rtc stream; dimmed without one |
 | Stats | yes | engine and resolution | no |
 | **Talk** | with `microphone` in `media` and `webrtc` in `mode` | hidden | hidden |
 | **Record** | the card's first go2rtc stream, see [Recording](#recording) | the same, from this view too | the same, from this view too |
 | Badge | `RTC`, `MSE`, `HLS`… | `NATIVE HLS` or `HLS.JS`: the engine playing | `IFRAME` |
 
-Tools a stream cannot serve are dimmed and disabled, not hidden, so the bar keeps its layout when you switch streams. A snapshot the browser refuses anyway (a same-origin playlist whose segments come from elsewhere) is reported in a notification.
+Tools a stream cannot serve are dimmed and disabled, not hidden, so the bar keeps its layout when you switch streams.
+
+**Snapshot** saves the picture on screen as a JPEG file. Where the screen has none to save (no frame yet, an error, a `poster` from a URL, an `iframe` stream, an `hls` stream whose picture the browser does not let the card read), it takes a frame from the server instead: of the go2rtc stream shown, else of the card's first go2rtc stream (the one **Record** records). When that is not the stream on screen, a notification names it ("Snapshot from stream HD"). The WebRTC Camera integration gets the frame from go2rtc, which can take several seconds (a camera that sleeps wakes up for it); the button pulses meanwhile (on the narrowest cards, where it sits in the "more" menu, the "more" button does), and the card gives up after 30 s. Limits of the frame from the server:
+
+- It comes from the integration's own go2rtc, whatever `server` says, so a card with `server` never asks for one: its snapshot saves only the picture on screen.
+- With WebRTC Camera 3.7.0 and later, a user who is not an administrator gets a frame only of an `entity` stream (`camera.*`). The card cannot tell in advance: it asks, and says so if the server refuses.
+
+Snapshot is dimmed only where neither way works: on an `iframe` stream, or an `hls` stream the browser does not let the card read, of a card with no go2rtc stream or with `server`. A snapshot that saves nothing says why in a notification: the browser refused the picture (a same-origin playlist whose segments come from elsewhere), the user may not get the frame, the server sent none within 30 s, or there is no frame yet. The file, `snapshot_<UTC date and time>.jpeg`, is saved the way Home Assistant saves a camera snapshot, so the companion app saves it too: Android saves it to Downloads; iOS 17 and later show a download sheet, then the share sheet.
 
 Like go2rtc streams, a direct stream stops 5 s after the card leaves the view or the tab is hidden, and starts again on return; `background: true` keeps it running. A card that loads out of view (below the fold, or less than `intersection` of it visible) starts only once it is scrolled into view. On that stop an `iframe` stream's frame is removed, so the provider's player stops downloading, and it loads afresh on return. A card that loads in a hidden tab (a dashboard opened in a background tab) starts only once the tab is shown, and a return to the tab starts only a card in view. Only a `poster` URL applies to direct streams; a go2rtc stream name as `poster` is not shown for them.
 
@@ -192,7 +199,7 @@ With the [Speakeasy integration](https://github.com/petrouv/ha-speakeasy) added 
 - The card records the first go2rtc stream of `streams` (`url` or `entity`; by convention HD), whatever is shown, also while an `hls` or `iframe` stream is on screen. `hls` and `iframe` streams are not on go2rtc: they are skipped and cannot be recorded. `record_url` overrides it. A card with neither has no **Record** button.
 - While recording, the button is a red dot and the elapsed time runs in the status tray; a tap stops it.
 - Cards (with the control bar) whose first go2rtc stream (`url` exactly, `entity` case-insensitive) and `server` (trailing `/` ignored; no `server` and the address written out count as different) match share one recording on any device. `record_url` is not compared: **Record** joins the running recording whatever `record_url` the card sets. A card with no go2rtc stream records its `record_url` and is matched by it in place of the first go2rtc stream: it shares the recording of cards whose first go2rtc stream `url`, or whose `record_url` in the same situation, is the same, with the same `server`.
-- After **Stop** the file is saved to Home Assistant **Media**, in the folder set in the integration options, and downloaded on the device where **Stop** was pressed. The companion app, which may not download files, gets a notification with an **Open** link instead.
+- After **Stop** the file is saved to Home Assistant **Media**, in the folder set in the integration options, and downloaded on the device where **Stop** was pressed, the way a snapshot is saved, so the companion app saves it too: Android saves it to Downloads; iOS 17 and later show a download sheet, then the share sheet.
 - A recording that ends without **Stop** (low disk space, no data from the camera, the stream ended, an error, Home Assistant stopping, the integration reloaded, disabled or removed) is reported once its file is saved, once per page on every device with a card showing it. A page whose card closed, or whose connection dropped, while the file was being saved reports it later, possibly before knowing whether it was saved. A file that could not be saved, after **Stop** too, is reported as lost, or as kept for the integration to save at its next start. Notices name the camera: the card's `title`, else the camera entity's name, else the go2rtc stream name or the camera address without login, path and query. With no card open nothing is shown; for that, automate on the integration's [`speakeasy_recording_finished`](https://github.com/petrouv/ha-speakeasy#event) event.
 - A camera that is asleep or offline cannot be recorded: after a few seconds of retrying, the card says it did not answer.
 
