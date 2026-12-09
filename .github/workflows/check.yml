@@ -17,5 +17,8 @@ jobs:
         with:
           node-version: '22'
       # also syntax-checks the bundle with node and verifies vendor/ checksums
-      - name: Verify speakeasy-card.js matches src/ and vendor/
+      - name: Verify speakeasy-card.js and the hls.js file match src/ and vendor/
         run: python3 scripts/build.py --check
+      # the build's own checks on edited copies of vendor/ and src/ (no browser)
+      - name: Build script tests
+        run: python3 scripts/tests/test_build.py

@@ -1,6 +1,8 @@
-Speakeasy includes code from the following projects, both under the MIT License.
+Speakeasy includes code from the following projects.
 
-go2rtc — vendor/video-rtc.js
+Under the MIT License (its text is below):
+
+go2rtc — vendor/video-rtc.js (v1.10.0)
 https://github.com/AlexxIT/go2rtc
 Copyright (c) 2022 Alexey Khit
 
@@ -10,6 +12,10 @@ Copyright (c) 2023 Alexey Khit
 
 digital-ptz.js is a build of pan-zoom-controller by dbuezas
 (https://github.com/dbuezas/pan-zoom-controller), taken as distributed with WebRTC Camera.
+
+acorn — vendor/acorn.mjs, used only by the build (scripts/play-sites.mjs), not part of the card
+https://github.com/acornjs/acorn
+Copyright (C) 2012-2022 by various contributors (see AUTHORS)
 
 MIT License text for the projects above:
 
@@ -30,3 +36,13 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Under the Apache License, Version 2.0:
+
+hls.js — vendor/hls.light.min.mjs, shipped as hls.light-<version>.min.js next to the card
+https://github.com/video-dev/hls.js
+Copyright (c) 2017 Dailymotion (http://www.dailymotion.com)
+Its mp4-generator and exp-golomb code is derived from the HLS library for video.js
+(https://github.com/videojs/videojs-contrib-hls), Copyright (c) 2013-2015 Brightcove.
+The hls.js license notice is vendor/hls.js.LICENSE, repeated at the top of hls.light-<version>.min.js;
+the License text is at https://www.apache.org/licenses/LICENSE-2.0

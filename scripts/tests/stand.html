@@ -1,0 +1,265 @@
+<!doctype html>
+<!-- Stand for the browser tests, driven by run.py. Not part of the card. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>speakeasy-card tests</title>
+</head>
+<body>
+<div id="stage" style="width: 600px"></div>
+
+<!-- Instruments, installed before the bundle loads so they see everything the card does. -->
+<script>
+'use strict';
+
+// --- event listeners on <video> elements and window, for "nothing left behind" checks. `once` listeners are
+// not counted: they remove themselves when they fire, which the count could not follow.
+(() => {
+    const registry = new Set();
+    const add = EventTarget.prototype.addEventListener;
+    const remove = EventTarget.prototype.removeEventListener;
+    const tracked = target => target instanceof HTMLMediaElement || target === window;
+    const captureOf = options => typeof options === 'boolean' ? options : !!(options && options.capture);
+    const find = (target, type, listener, capture) =>
+        [...registry].find(e => e.target === target && e.type === type && e.listener === listener && e.capture === capture);
+    EventTarget.prototype.addEventListener = function (type, listener, options) {
+        const signal = options && typeof options === 'object' ? options.signal : undefined;
+        const once = options && typeof options === 'object' && options.once;
+        if (tracked(this) && listener && !once && !(signal && signal.aborted)
+            && !find(this, type, listener, captureOf(options))) {
+            const entry = {target: this, type, listener, capture: captureOf(options)};
+            registry.add(entry);
+            if (signal) add.call(signal, 'abort', () => registry.delete(entry));
+        }
+        return add.call(this, type, listener, options);
+    };
+    EventTarget.prototype.removeEventListener = function (type, listener, options) {
+        const entry = tracked(this) && find(this, type, listener, captureOf(options));
+        if (entry) registry.delete(entry);
+        return remove.call(this, type, listener, options);
+    };
+    /** Live listeners on a target: of one type, or all of them. */
+    window.listeners = (target, type) =>
+        [...registry].filter(e => e.target === target && (!type || e.type === type)).length;
+    /** Live listeners on a target as {type: count}. */
+    window.listenerTypes = target => {
+        const out = {};
+        for (const e of registry) if (e.target === target) out[e.type] = (out[e.type] || 0) + 1;
+        return out;
+    };
+})();
+
+// --- hls.js instances. run.py answers the card's import of the hls.js file with a module that passes the real
+// one through hlsjs.wrap(): the card gets a subclass that counts what is created and destroyed. setHlsJs('missing')
+// makes run.py answer that file with 404 (until setHlsJs('ok')), like a manual install that copied only the card.
+window.hlsjs = {
+    loaded: false,
+    created: 0,
+    live: new Set(),
+    wrap(Hls) {
+        hlsjs.loaded = true;
+        return class CountedHls extends Hls {
+            constructor(...args) {
+                super(...args);
+                hlsjs.created++;
+                hlsjs.live.add(this);
+            }
+            destroy() {
+                hlsjs.live.delete(this);
+                return super.destroy();
+            }
+        };
+    },
+};
+window.setHlsJs = async state => {
+    await fetch('/__stand/hlsjs/' + state);
+};
+/** Paths (with query) of the requests for the hls.js file, failed ones included. */
+window.hlsJsRequests = () => performance.getEntriesByType('resource')
+    .map(entry => new URL(entry.name))
+    .filter(url => /^\/hls\.light-[^/]*\.min\.js$/.test(url.pathname) && !url.searchParams.has('stand-real'))
+    .map(url => url.pathname + url.search);
+
+// --- page visibility: headless Chrome never hides the page, the tests do
+(() => {
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', {configurable: true, get: () => hidden});
+    Object.defineProperty(document, 'visibilityState', {configurable: true, get: () => hidden ? 'hidden' : 'visible'});
+    window.setHidden = value => {
+        hidden = value;
+        document.dispatchEvent(new Event('visibilitychange'));
+    };
+})();
+
+// --- snapshots: record what saveScreenshot would download instead of navigating
+window.downloads = [];
+HTMLAnchorElement.prototype.click = function () { downloads.push(this.href.slice(0, 30)); };
+
+// --- go2rtc stand-in: opens at once, records what the card sends, answers only `hls` (with window.hlsPlaylist).
+// A WebRTC offer stays unanswered: the peer connection stays pending, which is enough for a go2rtc stream.
+window.wsLog = [];
+window.sockets = [];
+window.hlsPlaylist = null;
+window.WebSocket = class FakeWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(url) {
+        super();
+        this.url = url;
+        this.readyState = 0;
+        sockets.push(this);
+        setTimeout(() => {
+            if (this.readyState !== 0) return;
+            this.readyState = 1;
+            this.dispatchEvent(new Event('open'));
+        }, 10);
+    }
+    send(data) {
+        const msg = JSON.parse(data);
+        wsLog.push(msg);
+        if (msg.type === 'hls' && hlsPlaylist) this.reply({type: 'hls', value: hlsPlaylist});
+    }
+    reply(obj) {
+        setTimeout(() => {
+            if (this.readyState === 1) this.dispatchEvent(new MessageEvent('message', {data: JSON.stringify(obj)}));
+        }, 10);
+    }
+    close() {
+        if (this.readyState >= 2) return;
+        this.readyState = 3;
+        setTimeout(() => this.dispatchEvent(new Event('close')), 10);
+    }
+};
+window.openSockets = () => sockets.filter(s => s.readyState < 2).length;
+</script>
+
+<!-- module scripts run in document order: the card is defined before the stand code below -->
+<script type="module" src="../../speakeasy-card.js"></script>
+<script type="module">
+// --- minimal stand-ins for the Home Assistant frontend elements the card uses
+customElements.define('ha-card', class extends HTMLElement {});
+customElements.define('ha-icon', class extends HTMLElement {
+    get icon() { return this.getAttribute('icon'); }
+    set icon(value) { this.setAttribute('icon', value); }
+});
+customElements.define('ha-circular-progress', class extends HTMLElement {});
+
+// --- hass. `recorder` stands in for the Speakeasy integration (record protocol 1); set it before the first card.
+// `calls` records every callWS message. `auth/sign_path` settles a moment later, as over Home Assistant's socket:
+// the next `signFail` requests fail with `signError` (home-assistant-js-websocket's ERR_CONNECTION_LOST by
+// default), `signTimes` holds when each was asked, `signMaxInFlight` the most that overlapped.
+window.stand = {recorder: false, recordings: [], calls: [],
+    signFail: 0, signError: 3, signTimes: [], signInFlight: 0, signMaxInFlight: 0};
+const configWithout = {components: []};
+const configWith = {components: ['speakeasy']};
+/**
+ * A hass object as Home Assistant hands it to cards; a new one per language, as HA does.
+ * @param {string} lang
+ */
+window.makeHass = lang => ({
+    states: {},
+    language: lang,
+    locale: {language: lang},
+    themes: {},
+    config: stand.recorder ? configWith : configWithout,
+    callService: async () => {},
+    callWS: msg => {
+        stand.calls.push(msg);
+        if (msg.type === 'auth/sign_path') {
+            stand.signTimes.push(performance.now());
+            stand.signMaxInFlight = Math.max(stand.signMaxInFlight, ++stand.signInFlight);
+            const fail = stand.signFail > 0 && stand.signFail--;
+            return new Promise((resolve, reject) => setTimeout(() => {
+                stand.signInFlight--;
+                if (fail) reject(stand.signError);
+                else resolve({path: '/api/webrtc/ws?authSig=test'});
+            }, 20));
+        }
+        if (msg.type === 'speakeasy/info') {
+            return Promise.resolve({version: '0.0.0', protocol: 1, features: ['record'], configured: true});
+        }
+        return new Promise(() => {});
+    },
+    // HA-js's Connection fires 'ready' when it is back after a reconnect: fire('ready') stands in for that
+    connection: {
+        listeners: [],
+        addEventListener(type, callback) { this.listeners.push({type, callback}); },
+        removeEventListener(type, callback) {
+            const i = this.listeners.findIndex(l => l.type === type && l.callback === callback);
+            if (i >= 0) this.listeners.splice(i, 1);
+        },
+        fire(type) {
+            this.listeners.filter(l => l.type === type).forEach(l => l.callback(this));
+        },
+        subscribeMessage: async callback => {
+            setTimeout(() => callback({event: 'list', configured: true, recordings: stand.recordings}), 0);
+            return () => {};
+        },
+    },
+    hassUrl: path => location.origin + path,
+});
+window.lang = new URLSearchParams(location.search).get('lang') || 'en';
+
+/** Create a card the way Home Assistant does (setConfig, hass, append, hass again). */
+window.make = config => {
+    const card = document.createElement('speakeasy-card');
+    card.setConfig(config);
+    card.hass = makeHass(lang);
+    document.getElementById('stage').appendChild(card);
+    card.hass = makeHass(lang);
+    return card;
+};
+
+// --- helpers for tests.js
+window.sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+/** Wait until fn() is truthy; resolves to whether it got there in time. */
+window.until = async (fn, ms = 15000) => {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+        if (fn()) return true;
+        await sleep(50);
+    }
+    return !!fn();
+};
+let liveKeys = 0;
+/** A fresh live playlist (its clock starts on the first request); the key's prefix may name a behaviour. */
+window.live = (prefix = 'live', origin = '') => `${origin}/fixtures/live/${prefix}-${Date.now()}-${++liveKeys}/index.m3u8`;
+/** Another origin on the same server: the page runs on 127.0.0.1, this is localhost. */
+window.OTHER = `http://localhost:${location.port}`;
+</script>
+<script type="module" src="./tests.js"></script>
+<script type="module">
+/** [{name, options}] of every test, for run.py. */
+window.testList = () => Object.entries(TESTS).map(([name, test]) => ({name, options: test.options || {}}));
+
+/**
+ * Run one test; resolves to its checks as [name, passed, info]. An exception or the timeout is a failed check.
+ * @param {string} name
+ * @param {number} timeout ms
+ */
+window.runTest = async (name, timeout) => {
+    const checks = [];
+    const t = {
+        ok(label, condition, info) {
+            checks.push([label, !!condition, info === undefined ? null : info]);
+            return !!condition;
+        },
+    };
+    let timer;
+    try {
+        await Promise.race([
+            TESTS[name].run(t),
+            new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('timed out')), timeout); }),
+        ]);
+    } catch (e) {
+        checks.push(['no exception', false, String(e && e.stack || e)]);
+    }
+    clearTimeout(timer);
+    return checks;
+};
+window.ready = true;
+</script>
+</body>
+</html>

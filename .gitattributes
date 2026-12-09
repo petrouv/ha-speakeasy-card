@@ -1,0 +1,11 @@
+# Built files, committed because HACS serves them as they are: GitHub collapses their diffs in pull requests and
+# leaves them out of the language statistics. The sources are in src/ and vendor/. The bundle keeps its diff:
+# it is how a review sees that a rebuild changed only what the sources did.
+/speakeasy-card.js linguist-generated
+# hls.js: its license banner, then the library minified into one line of 370 kB. That diff cannot be read (a new
+# version is a new file name anyway, its bytes pinned by sha256 in vendor/vendor.json), so git says only that the
+# file changed.
+/hls.light-*.min.js linguist-generated -diff
+# The same line without the banner, vendored under a fixed name: it has no NUL bytes, so git would otherwise print
+# both versions in full on every hls.js update. GitHub already counts vendor/ as vendored.
+/vendor/hls.light.min.mjs -diff

@@ -8,9 +8,37 @@
   },
   "video-rtc.js": {
     "repo": "AlexxIT/go2rtc",
-    "commit": "7c05066c90ab6ad1fccb506d5f0408aa31ebe60f",
+    "commit": "e220416fd477324be6d4e85491b1b2903a8bf4ee",
     "path": "www/video-rtc.js",
     "license": "MIT",
-    "sha256": "d48ce627baf7c341a92c0f5844a3c546431f9db873ff21489671aba2ecfe64fb"
+    "sha256": "3fc4141c0a1540f02b13c9d3a23619ca3886a6d3f021ac8d7454f118796e88fa"
+  },
+  "hls.light.min.mjs": {
+    "npm": "hls.js",
+    "version": "1.7.4",
+    "path": "dist/hls.light.min.mjs",
+    "license": "Apache-2.0",
+    "sha256": "3d82a88cf9ae0d9aaab3cbe9ff6ecbb64bb89c54a399c34ae9bf8b559baeb20f"
+  },
+  "hls.js.LICENSE": {
+    "npm": "hls.js",
+    "version": "1.7.4",
+    "path": "LICENSE",
+    "license": "Apache-2.0",
+    "sha256": "ca8773cf798c7ed997d4dd7c8e23c348699f8d5b7462636694cc14de6cda12db"
+  },
+  "acorn.mjs": {
+    "npm": "acorn",
+    "version": "8.19.0",
+    "path": "dist/acorn.mjs",
+    "license": "MIT",
+    "sha256": "76254fc76529713b4dfd2532972d17a991ffd9aafeebb1f977445b5506b9fb0b"
+  },
+  "acorn.LICENSE": {
+    "npm": "acorn",
+    "version": "8.19.0",
+    "path": "LICENSE",
+    "license": "MIT",
+    "sha256": "76a876cf886ff9be2a8b5e2e86514fed06223c8c9f0c1e9ee9606e93841e00b7"
   }
 }
