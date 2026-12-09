@@ -5177,6 +5177,50 @@ window.TESTS = {
         },
     },
 
+    // --- the signed path carries its query: WebRTC Camera 3.7.0 refuses a parameter added after signing
+
+    'go2rtc: the stream\'s parameters are signed, nothing is appended after the signature': {
+        run: async t => {
+            const paths = () => stand.calls.filter(msg => msg.type === 'auth/sign_path').map(msg => msg.path);
+            const tail = url => new URL(url).search.split('authSig=')[1];
+            const card = make({url: 'cam one', server: 'http://go2rtc.test:1984/', mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            t.ok('url and server signed', paths().includes(
+                '/api/webrtc/ws?url=cam%20one&server=' + encodeURIComponent('http://go2rtc.test:1984/')), paths());
+            t.ok('the socket\'s query ends with the signature', tail(sockets[0].url) === 'test', sockets[0].url);
+            t.ok('no poster: one signature per connect', paths().length === 1, paths());
+
+            card.setConfig({entity: 'camera.door', mode: 'mse', muted: true});
+            t.ok('entity: new socket', await until(() => sockets.length === 2 && openSockets() === 1, 3000));
+            t.ok('entity signed', paths().at(-1) === '/api/webrtc/ws?entity=camera.door', paths());
+            t.ok('entity: the query ends with the signature', tail(sockets[1].url) === 'test', sockets[1].url);
+        },
+    },
+
+    'go2rtc: a go2rtc poster is signed with its own parameter, apart from the stream': {
+        run: async t => {
+            const card = make({url: 'cam', poster: 'cam_hd', mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            const paths = stand.calls.filter(msg => msg.type === 'auth/sign_path').map(msg => msg.path);
+            t.ok('poster signed on its own', paths.includes('/api/webrtc/ws?poster=cam_hd'), paths);
+            t.ok('stream signed without the poster', paths.includes('/api/webrtc/ws?url=cam'), paths);
+            const poster = card.video.getAttribute('poster') || '';
+            t.ok('poster: the signed path', poster.endsWith('/api/webrtc/ws?poster=cam_hd&authSig=test'), poster);
+            t.ok('socket without the poster', !sockets[0].url.includes('poster'), sockets[0].url);
+        },
+    },
+
+    'go2rtc: a poster that cannot be signed does not hold the stream back': {
+        run: async t => {
+            // the first request (the poster's, asked first) fails, the stream's goes through
+            stand.signFail = 1;
+            const card = make({url: 'cam', poster: 'cam_hd', mode: 'mse', muted: true});
+            t.ok('socket open', await until(() => openSockets() === 1, 3000));
+            t.ok('no poster', !card.video.getAttribute('poster'), card.video.getAttribute('poster'));
+            t.ok('no retry for the stream', stand.calls.filter(msg => msg.type === 'auth/sign_path').length === 2);
+        },
+    },
+
     // --- auth/sign_path retried while Home Assistant cannot sign (scheduleSignRetry)
 
     'go2rtc: Home Assistant restarting: sign_path is asked again with backoff, then the stream comes back': {

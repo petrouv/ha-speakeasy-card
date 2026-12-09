@@ -3245,7 +3245,7 @@ class IframeEmbed {
  * Layout needs CSS container queries and color-mix(): Chrome 111+, Safari 16.2+, Firefox 113+.
  */
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 
 /**
  * UI strings. English is the fallback; the language follows the Home Assistant
@@ -4738,32 +4738,26 @@ class SpeakeasyCard extends VideoRTCExt {
         // while retrying, keep saying what the card waits for instead of a bare "Loading.."
         this.setStatus('Loading..', this._signFailures ? this.statusValue : undefined);
 
-        this.hass.callWS({
-            type: 'auth/sign_path', path: '/api/webrtc/ws'
-        }).then(data => {
+        // go2rtc's integration (WebRTC Camera 3.7.0 and later) takes a signature only with every query parameter
+        // signed in it: so the stream and the poster are signed with theirs, each its own path, at the same time
+        const params = this.go2rtcParams();
+        let poster = this.config.poster && !this.config.poster_remote
+            ? this.signPath({poster: this.config.poster}) : null;
+        // a poster that cannot be signed is no reason to keep the stream waiting; alone, it is retried like one
+        if (poster && params) poster = poster.catch(() => null);
+        Promise.all([params ? this.signPath(params) : null, poster]).then(([url, posterURL]) => {
             if (seq !== this._connectSeq) return; // superseded by a reconnect / disconnect
             this._connecting = false;
             this._signFailures = 0;
             this.unwatchSignReady();
 
-            if (this.config.poster && !this.config.poster_remote) {
-                this.video.poster = this.hass.hassUrl(data.path) + '&poster=' + encodeURIComponent(this.config.poster);
-            }
+            if (posterURL) this.video.poster = posterURL;
 
-            this.wsURL = 'ws' + this.hass.hassUrl(data.path).substring(4);
-
-            if (this.config.entity) {
-                this.wsURL += '&entity=' + encodeURIComponent(this.config.entity);
-            } else if (this.config.url) {
-                this.wsURL += '&url=' + encodeURIComponent(this.config.url);
-            } else {
+            if (!url) {
                 this.setStatus('IMG');
                 return;
             }
-
-            if (this.config.server) {
-                this.wsURL += '&server=' + encodeURIComponent(this.config.server);
-            }
+            this.wsURL = 'ws' + url.substring(4);
 
             if (super.onconnect()) {
                 this.setStatus('Loading...');
@@ -4787,6 +4781,34 @@ class SpeakeasyCard extends VideoRTCExt {
         });
 
         return true;
+    }
+
+    /**
+     * The query of the WebRTC Camera integration's `/api/webrtc/ws` for this stream: what go2rtc plays and,
+     * with `server`, which go2rtc. Null when the stream names nothing to play.
+     * @returns {?Object<string, string>}
+     */
+    go2rtcParams() {
+        const params = {};
+        if (this.config.entity) params.entity = this.config.entity;
+        else if (this.config.url) params.url = this.config.url;
+        else return null;
+        if (this.config.server) params.server = this.config.server;
+        return params;
+    }
+
+    /**
+     * A signed URL of the WebRTC Camera integration's `/api/webrtc/ws` with `params` in its query. The parameters
+     * go into the signed path: from 3.7.0 the integration checks the signature through Home Assistant, which
+     * refuses a parameter added after signing (403); earlier versions take either form.
+     * @param {Object<string, string>} params
+     * @returns {Promise<string>} absolute http(s) URL
+     */
+    signPath(params) {
+        const query = Object.entries(params)
+            .map(([key, value]) => key + '=' + encodeURIComponent(value)).join('&');
+        return this.hass.callWS({type: 'auth/sign_path', path: '/api/webrtc/ws?' + query})
+            .then(data => this.hass.hassUrl(data.path));
     }
 
     /**

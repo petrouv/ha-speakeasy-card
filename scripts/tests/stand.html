@@ -174,7 +174,8 @@ window.makeHass = lang => ({
             return new Promise((resolve, reject) => setTimeout(() => {
                 stand.signInFlight--;
                 if (fail) reject(stand.signError);
-                else resolve({path: '/api/webrtc/ws?authSig=test'});
+                // Home Assistant signs the path with its query and appends the signature to it
+                else resolve({path: msg.path + (msg.path.includes('?') ? '&' : '?') + 'authSig=test'});
             }, 20));
         }
         if (msg.type === 'speakeasy/info') {

@@ -27,7 +27,7 @@ A doorbell, intercom and camera card for Home Assistant: live WebRTC video, push
 
 ## Requirements
 
-- For go2rtc streams (`url`, `entity`), the **[WebRTC Camera](https://github.com/AlexxIT/WebRTC)** integration. The card connects to its `/api/webrtc/ws` endpoint, which proxies the stream from the built-in or an external go2rtc; the go2rtc add-on or Home Assistant's built-in go2rtc alone are not enough. Its `webrtc-camera` card is not used and does not conflict. A card with only `hls` and `iframe` streams needs neither. While Home Assistant restarts, a card that has lost its go2rtc stream says it is waiting for Home Assistant and keeps trying while it is in view (always, with `background: true`, and while its video plays in picture-in-picture, also after the card left the page): at once when Home Assistant's connection is back, otherwise backing off to every 15 s. It then plays again by itself.
+- For go2rtc streams (`url`, `entity`), the **[WebRTC Camera](https://github.com/AlexxIT/WebRTC)** integration. The card connects to its `/api/webrtc/ws` endpoint, which proxies the stream from the built-in or an external go2rtc; the go2rtc add-on or Home Assistant's built-in go2rtc alone are not enough. Its `webrtc-camera` card is not used and does not conflict. WebRTC Camera 3.7.0 and later need Speakeasy 0.3.1 or later: they refuse the stream address that earlier versions of the card build (403). They also let a user who is not an administrator open only `entity` streams of `camera.*` entities the user may see; `url` streams, `server` and a go2rtc stream name as `poster` are for administrators (a `camera.*` or `image.*` entity, or a URL, works as `poster` for everyone). A card with only `hls` and `iframe` streams needs neither. While Home Assistant restarts, a card that has lost its go2rtc stream says it is waiting for Home Assistant and keeps trying while it is in view (always, with `background: true`, and while its video plays in picture-in-picture, also after the card left the page): at once when Home Assistant's connection is back, otherwise backing off to every 15 s. It then plays again by itself.
 - **HTTPS** (or `localhost`) for the microphone: browsers require it for `getUserMedia`.
 - For talking, a go2rtc stream with an audio backchannel. Audio to the camera goes over WebRTC only, hence the default mode `webrtc`.
 - A browser with CSS container queries and `color-mix()`: Chrome / Android WebView 111+, Safari / iOS 16.2+, Firefox 113+. The current Home Assistant companion app qualifies.
@@ -43,7 +43,7 @@ Install "Speakeasy — Doorbell, Intercom & Camera Card" and reload the page. Wi
 [![Open your Home Assistant instance and show your dashboard resources.](https://my.home-assistant.io/badges/lovelace_resources.svg)](https://my.home-assistant.io/redirect/lovelace_resources/)
 
 ```yaml
-url: /local/speakeasy-card.js?v=0.3.0
+url: /local/speakeasy-card.js?v=0.3.1
 type: module
 ```
 
