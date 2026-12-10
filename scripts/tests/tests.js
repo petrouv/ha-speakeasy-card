@@ -175,9 +175,10 @@ const redCanvas = () => {
  * socket and sends redCanvas(), so the card shows frames from a real (loopback) connection, and closing the card's
  * side ends their track as with go2rtc. Returns a function that closes the peer.
  * @param {WebSocket} socket the stand's socket the offer went over
- * @param {{talk: boolean}} [options] talk: take the card's microphone channel (a camera with a backchannel)
+ * @param {{talk: boolean, from: Promise}} [options] talk: take the card's microphone channel (a camera with a
+ *     backchannel); from: the frames start only once it settles (a picture that comes long after the connection)
  */
-const answerOffer = async (socket, {talk = false} = {}) => {
+const answerOffer = async (socket, {talk = false, from = null} = {}) => {
     const at = wsLog.findLastIndex(msg => msg.type === 'webrtc/offer');
     const painter = redCanvas();
     const peer = new RTCPeerConnection();
@@ -185,7 +186,9 @@ const answerOffer = async (socket, {talk = false} = {}) => {
     for (const transceiver of peer.getTransceivers()) {
         if (transceiver.receiver.track.kind === 'video') {
             transceiver.direction = 'sendonly';
-            await transceiver.sender.replaceTrack(painter.track);
+            // a sender without a track sends nothing: the card's track stays silent till then
+            if (from) from.then(() => transceiver.sender.replaceTrack(painter.track)).catch(() => {});
+            else await transceiver.sender.replaceTrack(painter.track);
         } else {
             // receiving takes the microphone's sendonly channel; the card's recvonly audio ends up inactive
             transceiver.direction = talk ? 'recvonly' : 'inactive';
@@ -3320,21 +3323,50 @@ window.TESTS = {
 
     // --- go2rtc's mp4 (asked for with its codecs: VideoRTCExt.onmp4(), a copy of upstream's)
 
-    'go2rtc mp4: asked for with its codecs and shown; the user\'s pause closes the socket, play asks again': {
+    'go2rtc mp4: asked for with its codecs and shown as MP4; the user\'s pause closes the socket, play asks again': {
         run: async t => {
+            const mp4 = await redMp4();
+            t.ok('the stand records MP4', !!mp4);
             const card = make({url: 'cam', mode: 'mp4', muted: true});
-            const state = () => [badge(card), playIcon(card), card.userPaused, sockets.length, openSockets()];
+            const spinner = c => getComputedStyle(q(c, '.spinner')).display !== 'none';
+            const state = (c = card) => [badge(c), playIcon(c), c.userPaused, sockets.length, openSockets(),
+                spinner(c)];
             t.ok('mp4 asked for', await until(() => asked('mp4') === 1, 3000), wsLog);
             const request = wsLog.find(msg => msg.type === 'mp4');
             t.ok('with the codecs the video plays', !!request && /avc1/.test(request.value), request);
-            sockets[0].reply({type: 'mp4', value: request ? request.value : ''});
-            t.ok('badge MP4', await badgeBecomes(card, 'MP4'), state());
+            // go2rtc v1.7.0 and later answer the mp4 request as they answer MSE's: type `mse`, the content type of
+            // its codecs (internal/mp4/ws.go); only go2rtc before v1.7.0 answered with type `mp4` (checked below)
+            sockets[0].reply({type: 'mse', value: 'video/mp4; codecs="avc1.42E01E"'});
+            t.ok('badge MP4, not MSE', await badgeBecomes(card, 'MP4'), state());
+            if (mp4) sendData(card, mp4);
+            t.ok('the frame in the poster', await until(() => card.video.poster.startsWith('data:image/jpeg'), 5000),
+                state());
+            t.ok('no spinner over the frames', !spinner(card), state());
+            card.toggleStats(true);
+            await card.updateStats();
+            t.ok('the stats name MP4', q(card, '.stats-overlay').innerText.startsWith('MP4'),
+                q(card, '.stats-overlay').innerText);
+            card.toggleStats(false);
             t.ok('icon pause', playIcon(card) === 'mdi:pause', state());
             tool(card, 'play').click();
             t.ok('paused: the socket closed', card.userPaused && openSockets() === 0, state());
             tool(card, 'play').click();
             t.ok('play: mp4 asked again on a new socket', await until(() => asked('mp4') === 2
                 && openSockets() === 1, 3000), state());
+            card.DISCONNECT_TIMEOUT = 100;
+            card.remove();
+            await sleep(300);
+
+            // go2rtc before v1.7.0 answered the mp4 request with a message of type `mp4` (its MIME type as the value)
+            const requests = asked('mp4');
+            const old = make({url: 'cam', mode: 'mp4', muted: true});
+            t.ok('go2rtc before v1.7.0: mp4 asked for', await until(() => asked('mp4') === requests + 1
+                && openSockets() === 1, 3000), state(old));
+            sockets.at(-1).reply({type: 'mp4', value: 'video/mp4; codecs="avc1.42E01E"'});
+            t.ok('go2rtc before v1.7.0: its answer of type mp4: badge MP4', await badgeBecomes(old, 'MP4'), state(old));
+            if (mp4) sendData(old, mp4);
+            t.ok('go2rtc before v1.7.0: the frame in the poster, no spinner over it', await until(() =>
+                old.video.poster.startsWith('data:image/jpeg'), 5000) && !spinner(old), state(old));
         },
     },
 
@@ -4136,6 +4168,95 @@ window.TESTS = {
                     t.ok(paused ? 'paused: the stream stopped for the pause' : 'MSE goes on on its socket', paused
                         ? card._pauseStopped && openSockets() === 0 && !card.ws
                         : !card._pauseStopped && openSockets() === 1 && card.ws === socket, state());
+                    card.DISCONNECT_TIMEOUT = 100;
+                    card.remove();
+                    await sleep(300);
+                }
+            } finally {
+                closes.forEach(close => close());
+                navigator.mediaDevices.getUserMedia = gum;
+                audio.close();
+            }
+        },
+    },
+
+    'talk: MSE winning over a connection kept across a lost socket, after upstream\'s reconnect fired, connects again': {
+        run: async t => {
+            const chunks = await redWebm();
+            const audio = new AudioContext();
+            const gum = navigator.mediaDevices.getUserMedia;
+            navigator.mediaDevices.getUserMedia = async () => audio.createMediaStreamDestination().stream;
+            const closes = [];
+            try {
+                for (const paused of [false, true]) {
+                    const card = make({url: 'cam', mode: 'webrtc,mse', media: 'video,audio,microphone',
+                        muted: true});
+                    card.RECONNECT_TIMEOUT = 300;
+                    // past the moment the frames start: watchPeerMedia() would drop the connection by itself then
+                    card.MEDIA_START_TIMEOUT = 10000;
+                    card.notify = () => {};
+                    const talkActive = () => q(card, '.talk').classList.contains('active');
+                    const state = () => [paused, badge(card), statusText(card), card.pc && card.pc.connectionState,
+                        card.pcState, !!card.micTrack, talkActive(), card.userPaused, card._pauseStopped,
+                        sockets.length, openSockets(), !!card.reconnectTID, card.wsState, card.streamFailed];
+                    const offers = asked('webrtc/offer');
+                    const mses = asked('mse');
+                    t.ok(`paused ${paused}: MSE and WebRTC asked for`, await until(() => !!card.pc
+                        && openSockets() === 1 && asked('webrtc/offer') === offers + 1 && asked('mse') === mses + 1,
+                        3000), state());
+                    const socket = sockets.at(-1);
+                    // codecs that outrank WebRTC's picture alone (the answer refuses its sound): MSE wins over the
+                    // connection's first frame, as long as nothing replaces them
+                    socket.reply({type: 'mse', value: 'video/mp4; codecs="avc1.640029,mp4a.40.2"'});
+                    let start;
+                    const later = new Promise(resolve => { start = resolve; });
+                    closes.push(await answerOffer(socket, {talk: true, from: later}));
+                    t.ok(`paused ${paused}: connected, no frame yet`, await until(() => card.pc
+                        && card.pc.connectionState === 'connected', 8000) && card.pcState === WebSocket.CONNECTING,
+                        state());
+                    const pc = card.pc;
+                    await card.toggleMicrophone();
+                    t.ok(`paused ${paused}: talking`, !!card.micTrack && talkActive(), state());
+                    if (paused) {
+                        card.pauseByUser();
+                        t.ok('paused while talking: the stream goes on', card.userPaused && !card._pauseStopped,
+                            state());
+                    }
+                    // go2rtc's socket lost (a Home Assistant restart): the connection carries the talk on, and
+                    // upstream's reconnect, due at once (the connect is older than RECONNECT_TIMEOUT), finds it
+                    // there and connects nothing
+                    const opened = sockets.length;
+                    socket.close();
+                    await sleep(800);
+                    t.ok(`paused ${paused}: socket lost: the connection kept, the reconnect fired, nothing connected`,
+                        card.pc === pc && !card.ws && !card.reconnectTID && sockets.length === opened
+                        && card.wsState === WebSocket.CONNECTING, state());
+                    // its first frame now: upstream ranks it against the lost socket's MSE codecs, and MSE wins
+                    start();
+                    t.ok(`paused ${paused}: MSE won, the connection dropped, the talk ended`, await until(() =>
+                        card.pc !== pc && pc.signalingState === 'closed', 8000) && !card.micTrack && !talkActive(),
+                        state());
+                    if (paused) {
+                        // the pause the talk put off stops the stream: nothing connects until the user plays
+                        await sleep(500);
+                        t.ok('paused: stopped for the pause, nothing connects', card._pauseStopped
+                            && sockets.length === opened && openSockets() === 0
+                            && card.wsState === WebSocket.CLOSED && !card.streamFailed, state());
+                        tool(card, 'play').click();
+                        t.ok('paused: play connects anew', await until(() => sockets.length === opened + 1
+                            && openSockets() === 1 && asked('mse') === mses + 2, 3000), state());
+                    } else {
+                        t.ok('a new socket asks for MSE and WebRTC again', await until(() =>
+                            sockets.length === opened + 1 && openSockets() === 1 && asked('mse') === mses + 2
+                            && asked('webrtc/offer') === offers + 2, 3000), state());
+                        sockets.at(-1).reply({type: 'mse', value: 'video/webm; codecs="vp8"'});
+                        await sleep(100);
+                        chunks.forEach(chunk => sockets.at(-1).dispatchEvent(new MessageEvent('message',
+                            {data: chunk.slice(0)})));
+                        t.ok('MSE plays again, no error', await until(() => badge(card) === 'MSE'
+                            && card.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !card.video.paused
+                            && isRed(centrePixel(card.video)), 6000) && !card.streamFailed, state());
+                    }
                     card.DISCONNECT_TIMEOUT = 100;
                     card.remove();
                     await sleep(300);
@@ -6432,6 +6553,341 @@ window.TESTS = {
             await mseAnswer();
             t.ok('hidden: the new connect has its own timer', await until(() => hidden.streamFailed
                 && badge(hidden) === 'error', 4000), state(hidden));
+        },
+    },
+
+    'go2rtc mjpeg / mp4 that bring no frame end after MEDIA_START_TIMEOUT, play asks again; not after a frame, a pause or a hidden tab': {
+        run: async t => {
+            const mp4 = await redMp4();
+            t.ok('the stand records MP4', !!mp4);
+            const FRAMES = {mjpeg: new Uint8Array([0xff, 0xd8, 0x00, 0xff, 0xd9]).buffer, mp4};
+            // go2rtc's answer to each request: mp4's is of type `mse` (internal/mp4/ws.go)
+            const ANSWERS = {mjpeg: {type: 'mjpeg'}, mp4: {type: 'mse', value: 'video/mp4; codecs="avc1.42E01E"'}};
+            const state = c => [badge(c), statusText(c), playIcon(c), c.streamFailed, c.userPaused, sockets.length,
+                openSockets(), asked('mjpeg'), asked('mp4'), !!c.reconnectTID, (c._pendingModes || []).join()];
+            const answer = async mode => {
+                sockets.at(-1).reply(ANSWERS[mode]);
+                await sleep(100);
+            };
+            /** A card of `mode` alone whose request go2rtc has answered. */
+            const start = async (mode, label) => {
+                const n = sockets.length;
+                const requests = asked(mode);
+                const card = make({url: 'cam', mode, muted: true});
+                card.MEDIA_START_TIMEOUT = 1500;
+                card.RECONNECT_TIMEOUT = 8000;
+                t.ok(`${label}: asked for`, await until(() => sockets.length === n + 1 && openSockets() === 1
+                    && asked(mode) === requests + 1, 3000), state(card));
+                await answer(mode);
+                return card;
+            };
+            const done = async card => {
+                card.DISCONNECT_TIMEOUT = 100;
+                card.remove();
+                await sleep(300);
+            };
+
+            for (const mode of ['mjpeg', 'mp4']) {
+                const BADGE = mode.toUpperCase();
+                // go2rtc answers, and no frame follows (a source that sends nothing, a transcoder that never starts)
+                const card = await start(mode, `${mode}: no frame`);
+                await sleep(600);
+                t.ok(`${mode}: before the timeout it waits under its badge`, badge(card) === BADGE
+                    && !card.streamFailed && openSockets() === 1, state(card));
+                t.ok(`${mode}: after it final, icon play`, await until(() => card.streamFailed
+                    && badge(card) === 'error' && playIcon(card) === 'mdi:play', 4000), state(card));
+                t.ok(`${mode}: its text names the mode`, statusText(card) === card.t(`${mode}NoMedia`)
+                    && statusText(card).startsWith(BADGE), statusText(card));
+                t.ok(`${mode}: the socket closed, no retry by itself`, openSockets() === 0 && !card.reconnectTID,
+                    state(card));
+                await sleep(300);
+                t.ok(`${mode}: the card's error is no pause of the user's`, !card.userPaused, state(card));
+                const n = sockets.length;
+                const requests = asked(mode);
+                tool(card, 'play').click();
+                t.ok(`${mode}: play asks again`, await until(() => sockets.length === n + 1 && openSockets() === 1
+                    && asked(mode) === requests + 1, 3000), state(card));
+                // the new connect waits afresh, and a frame in time ends the wait
+                await answer(mode);
+                t.ok(`${mode}: the retry under its badge`, badge(card) === BADGE && !card.streamFailed, state(card));
+                if (FRAMES[mode]) sendData(card, FRAMES[mode]);
+                t.ok(`${mode}: its frame in the poster`, await until(() =>
+                    card.video.poster.startsWith('data:image/jpeg'), 3000), state(card));
+                await sleep(2000);
+                t.ok(`${mode}: a frame in time: past the timeout it goes on`, badge(card) === BADGE
+                    && !card.streamFailed && openSockets() === 1, state(card));
+                await done(card);
+
+                // the user's pause before the timeout closes the socket: nothing fails after it
+                const paused = await start(mode, `${mode}: paused`);
+                tool(paused, 'play').click();
+                await sleep(2000);
+                t.ok(`${mode}: paused: no error after the timeout`, paused.userPaused && !paused.streamFailed
+                    && badge(paused) !== 'error' && openSockets() === 0, state(paused));
+                await done(paused);
+
+                // a hidden tab: no error while hidden, before its teardown too; the return waits afresh
+                const hidden = await start(mode, `${mode}: hidden`);
+                hidden.DISCONNECT_TIMEOUT = 2500;
+                setHidden(true);
+                await sleep(2000);
+                t.ok(`${mode}: hidden: no error past the timeout before the teardown`, openSockets() === 1
+                    && !hidden.streamFailed && badge(hidden) !== 'error', state(hidden));
+                t.ok(`${mode}: hidden: torn down, no error`, await until(() => openSockets() === 0, 2000)
+                    && !hidden.streamFailed, state(hidden));
+                const again = asked(mode);
+                setHidden(false);
+                t.ok(`${mode}: hidden: the return connects anew`, await until(() => openSockets() === 1
+                    && asked(mode) === again + 1, 3000), state(hidden));
+                await answer(mode);
+                t.ok(`${mode}: hidden: the new connect has its own wait`, await until(() => hidden.streamFailed
+                    && badge(hidden) === 'error', 4000), state(hidden));
+                await done(hidden);
+
+                // a tab hidden past the timeout and shown again before its stop: the stream goes on, and so does the
+                // wait, which ends it once the card is seen again
+                const back = await start(mode, `${mode}: back`);
+                back.DISCONNECT_TIMEOUT = 2500;
+                setHidden(true);
+                await sleep(1700);
+                setHidden(false);
+                await sleep(300);
+                t.ok(`${mode}: back before the stop: the same socket, no error yet`, openSockets() === 1
+                    && sockets.length === sockets.indexOf(back.ws) + 1 && !back.streamFailed, state(back));
+                t.ok(`${mode}: back: final once seen without a frame`, await until(() => back.streamFailed
+                    && badge(back) === 'error', 3000), state(back));
+                await done(back);
+            }
+
+            // go2rtc before v1.7.0 answered the mp4 request with a message of type `mp4`: the same wait
+            ANSWERS.mp4 = {type: 'mp4', value: 'video/mp4; codecs="avc1.42E01E"'};
+            const old = await start('mp4', 'mp4, go2rtc before v1.7.0: no frame');
+            t.ok('mp4, go2rtc before v1.7.0: before the timeout it waits under its badge', badge(old) === 'MP4'
+                && !old.streamFailed && openSockets() === 1, state(old));
+            t.ok('mp4, go2rtc before v1.7.0: after it final, its text names the mode', await until(() =>
+                old.streamFailed && badge(old) === 'error' && statusText(old) === old.t('mp4NoMedia'), 4000),
+                state(old));
+            await done(old);
+        },
+    },
+
+    'go2rtc mjpeg / mp4 with no frame: mp4 falls back to mjpeg, the mjpeg fallbacks end too, WebRTC beside them goes on': {
+        run: async t => {
+            const MP4 = 'video/mp4; codecs="avc1.42E01E"';
+            const mp4 = await redMp4();
+            t.ok('the stand records MP4', !!mp4);
+            const state = c => [badge(c), statusText(c), playIcon(c), c.streamFailed, sockets.length, openSockets(),
+                asked('mp4'), asked('mjpeg'), !!c.pc, (c._pendingModes || []).join()];
+            const done = async card => {
+                card.DISCONNECT_TIMEOUT = 100;
+                card.remove();
+                await sleep(300);
+            };
+            const final = card => until(() => card.streamFailed && badge(card) === 'error'
+                && statusText(card) === card.t('mjpegNoMedia') && openSockets() === 0, 4000);
+            // each scenario counts its own requests from a snapshot taken before its card: a scenario that went
+            // wrong fails its own checks, not the next ones'
+            const TYPES = ['mp4', 'mjpeg', 'mse', 'webrtc/offer'];
+            const snapshot = () => Object.fromEntries(TYPES.map(type => [type, asked(type)]));
+            /** The requests of `type` the cards sent go2rtc since `from` (snapshot()). */
+            const since = (from, type) => asked(type) - from[type];
+
+            // mp4,mjpeg: upstream's mjpeg fallback on the same socket, as on go2rtc's error of mp4; then its own wait.
+            // The helper video onmp4() decodes mp4's chunks in is caught as onmp4() makes it: a listener ahead of the
+            // card's holds back its 'loadeddata' while `hold` is set, as for a chunk whose decoding ends only once
+            // mp4 is out
+            let from = snapshot();
+            const both = make({url: 'cam', mode: 'mp4,mjpeg', muted: true});
+            both.MEDIA_START_TIMEOUT = 1500;
+            let helper = null;
+            let hold = false;
+            let held = false;
+            const createElement = document.createElement;
+            document.createElement = function (...args) {
+                const element = createElement.apply(this, args);
+                if (!helper && element instanceof HTMLVideoElement) {
+                    helper = element;
+                    element.addEventListener('loadeddata', ev => {
+                        if (!hold) return;
+                        held = true;
+                        ev.stopImmediatePropagation();
+                    });
+                }
+                return element;
+            };
+            try {
+                t.ok('mp4,mjpeg: mp4 asked for', await until(() => openSockets() === 1 && since(from, 'mp4') === 1,
+                    3000) && !!helper, state(both));
+            } finally {
+                document.createElement = createElement;
+            }
+            sockets.at(-1).reply({type: 'mse', value: MP4});
+            await sleep(100);
+            const poster = () => both.video.getAttribute('poster') || '';
+            const before = poster();
+            hold = true;
+            if (mp4) sendData(both, mp4);
+            t.ok('mp4,mjpeg: a chunk decoded before the timeout, its frame held back', await until(() => held, 1000)
+                && poster() === before, [held, poster().slice(0, 40)]);
+            t.ok('mp4,mjpeg: mjpeg asked for on the same socket, not final', await until(() =>
+                since(from, 'mjpeg') === 1, 4000) && openSockets() === 1 && !both.streamFailed
+                && badge(both) !== 'error', state(both));
+            // the decoding ends now, with mjpeg on: its frame stays out of the poster
+            hold = false;
+            if (helper) helper.dispatchEvent(new Event('loadeddata'));
+            await sleep(100);
+            t.ok('mp4,mjpeg: the frame of a chunk decoded once mp4 is out does not become the poster',
+                poster() === before && !!helper && helper.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA,
+                [poster().slice(0, 40), helper && helper.readyState]);
+            // a late chunk of mp4's (go2rtc's mp4 consumer lives on with the socket) is no JPEG
+            if (mp4) sendData(both, mp4);
+            await sleep(300);
+            t.ok('mp4,mjpeg: a late mp4 chunk does not become the poster', poster() === before,
+                poster().slice(0, 40));
+            sockets.at(-1).reply({type: 'mjpeg'});
+            t.ok('mp4,mjpeg: badge MJPEG', await badgeBecomes(both, 'MJPEG'), state(both));
+            t.ok('mp4,mjpeg: mjpeg with no frame is final', await final(both), state(both));
+            await done(both);
+
+            // webrtc,mjpeg: the mjpeg fallback after WebRTC failed
+            from = snapshot();
+            const rtc = make({url: 'cam', mode: 'webrtc,mjpeg', muted: true});
+            rtc.MEDIA_START_TIMEOUT = 1500;
+            t.ok('webrtc,mjpeg: the WebRTC offer sent', await until(() => !!rtc.pc && openSockets() === 1
+                && since(from, 'webrtc/offer') === 1, 3000), state(rtc));
+            peerState(rtc.pc, 'failed');
+            t.ok('webrtc,mjpeg: WebRTC failed: mjpeg asked for, not final', await until(() =>
+                since(from, 'mjpeg') === 1, 3000) && !rtc.streamFailed, state(rtc));
+            sockets.at(-1).reply({type: 'mjpeg'});
+            t.ok('webrtc,mjpeg: mjpeg with no frame is final', await final(rtc), state(rtc));
+            await done(rtc);
+
+            // mse,mjpeg: MSE with no data falls back to mjpeg (watchMseMedia()), whose own wait ends it
+            from = snapshot();
+            const mse = make({url: 'cam', mode: 'mse,mjpeg', muted: true});
+            mse.MEDIA_START_TIMEOUT = 1500;
+            t.ok('mse,mjpeg: MSE asked for', await until(() => openSockets() === 1 && since(from, 'mse') === 1,
+                3000), state(mse));
+            sockets.at(-1).reply({type: 'mse', value: 'video/webm; codecs="vp8"'});
+            t.ok('mse,mjpeg: MSE out, mjpeg asked for, not final', await until(() => since(from, 'mjpeg') === 1,
+                4000) && !mse.streamFailed, state(mse));
+            sockets.at(-1).reply({type: 'mjpeg'});
+            t.ok('mse,mjpeg: mjpeg with no frame is final', await final(mse), state(mse));
+            await done(mse);
+
+            // mp4,webrtc: mp4 with no frame while WebRTC still negotiates: not final, the socket kept; WebRTC failing
+            // then is final
+            from = snapshot();
+            const trying = make({url: 'cam', mode: 'mp4,webrtc', muted: true});
+            trying.MEDIA_START_TIMEOUT = 1500;
+            t.ok('mp4,webrtc: mp4 and the WebRTC offer asked for', await until(() => !!trying.pc
+                && since(from, 'mp4') === 1 && since(from, 'webrtc/offer') === 1, 3000), state(trying));
+            sockets.at(-1).reply({type: 'mse', value: MP4});
+            await sleep(2500);
+            t.ok('mp4,webrtc: mp4 out, WebRTC trying: not final, the socket kept', !trying.streamFailed
+                && !!trying.pc && openSockets() === 1 && !trying._pendingModes.includes('mp4'), state(trying));
+            peerState(trying.pc, 'failed');
+            t.ok('mp4,webrtc: WebRTC failing then is final', await until(() => trying.streamFailed
+                && badge(trying) === 'error' && openSockets() === 0, 3000), state(trying));
+            await done(trying);
+
+            // mp4,webrtc: WebRTC that plays before mp4's timeout: nothing fails after it
+            from = snapshot();
+            const playing = make({url: 'cam', mode: 'mp4,webrtc', muted: true});
+            playing.MEDIA_START_TIMEOUT = 4000;
+            t.ok('mp4,webrtc playing: mp4 and the WebRTC offer asked for', await until(() => !!playing.pc
+                && since(from, 'mp4') === 1 && since(from, 'webrtc/offer') === 1, 3000), state(playing));
+            sockets.at(-1).reply({type: 'mse', value: MP4});
+            const answered = performance.now();
+            await sleep(100);
+            const closePeer = await answerOffer(sockets.at(-1));
+            try {
+                t.ok('mp4,webrtc: WebRTC plays before the timeout', await until(() => badge(playing) === 'RTC'
+                    && isRed(centrePixel(playing.video)), 3500), state(playing));
+                await sleep(Math.max(0, answered + 4500 - performance.now()));
+                t.ok('mp4,webrtc: past mp4\'s timeout WebRTC plays on, no error', badge(playing) === 'RTC'
+                    && !playing.streamFailed && !playing.video.paused, state(playing));
+            } finally {
+                closePeer();
+            }
+        },
+    },
+
+    'go2rtc mp4,webrtc: mp4 with no frame under the user\'s pause a talk keeps on the open socket waits on past MEDIA_START_TIMEOUT; play then ends it': {
+        run: async t => {
+            const MP4 = 'video/mp4; codecs="avc1.42E01E"';
+            // the microphone: a silent track of the page's own
+            const audio = new AudioContext();
+            const gum = navigator.mediaDevices.getUserMedia;
+            navigator.mediaDevices.getUserMedia = async () => audio.createMediaStreamDestination().stream;
+            try {
+                const card = make({url: 'cam', mode: 'mp4,webrtc', media: 'video,audio,microphone', muted: true});
+                card.MEDIA_START_TIMEOUT = 1500;
+                const state = () => [badge(card), statusText(card), card.streamFailed, card.userPaused,
+                    card._pauseStopped, !!card.micTrack, openSockets(), !!card.ondata, (card._pendingModes || []).join()];
+                t.ok('mp4 and the offer with a send channel', await until(() => asked('mp4') === 1
+                    && !!card.pc && card.pc.getTransceivers().some(tr => tr.direction === 'sendonly'), 3000), state());
+                // the connection connects, its first frame still to come: the talk goes over it
+                Object.defineProperty(card.pc, 'connectionState', {configurable: true, value: 'connected'});
+                await card.toggleMicrophone();
+                t.ok('talking', !!card.micTrack, state());
+                // go2rtc answers mp4 (with a message of type `mse`), and no chunk follows
+                sockets.at(-1).reply({type: 'mse', value: MP4});
+                await sleep(100);
+                tool(card, 'play').click();
+                t.ok('paused while talking: the socket stays open', card.userPaused && !card._pauseStopped
+                    && openSockets() === 1, state());
+                // the pause keeps the socket and mp4 on it: the wait finds them there, and holds while the pause does
+                await sleep(2000);
+                t.ok('past the timeout under the pause: mp4 still waits, no error', !card.streamFailed
+                    && card._pendingModes.includes('mp4') && !!card.ondata && openSockets() === 1
+                    && badge(card) !== 'error', state());
+                tool(card, 'play').click();
+                t.ok('play: the wait goes on and ends mp4', await until(() => !card._pendingModes.includes('mp4')
+                    && !card.ondata, 3000), state());
+                t.ok('play: WebRTC still trying, the talk on: not final', !card.streamFailed && !card.userPaused
+                    && !!card.micTrack && openSockets() === 1 && badge(card) !== 'error', state());
+            } finally {
+                navigator.mediaDevices.getUserMedia = gum;
+                audio.close();
+            }
+        },
+    },
+
+    'go2rtc mjpeg / mp4: a switch before MEDIA_START_TIMEOUT: the old stream\'s wait does not end the new one, its own does': {
+        run: async t => {
+            // go2rtc's answer to each request: mp4's is of type `mse` (internal/mp4/ws.go)
+            const ANSWERS = {mjpeg: {type: 'mjpeg'}, mp4: {type: 'mse', value: 'video/mp4; codecs="avc1.42E01E"'}};
+            for (const mode of ['mjpeg', 'mp4']) {
+                const BADGE = mode.toUpperCase();
+                const n = sockets.length;
+                const requests = asked(mode);
+                const card = make({streams: [{url: 'cam_hd'}, {url: 'cam_sd'}], mode, muted: true});
+                card.MEDIA_START_TIMEOUT = 2000;
+                const state = () => [badge(card), statusText(card), card.streamFailed, sockets.length, openSockets(),
+                    asked(mode), (card._pendingModes || []).join()];
+                t.ok(`${mode}: HD asked for`, await until(() => sockets.length === n + 1 && openSockets() === 1
+                    && asked(mode) === requests + 1, 3000), state());
+                // HD answered, no frame: its wait ends 2 s from here
+                sockets.at(-1).reply(ANSWERS[mode]);
+                const answered = performance.now();
+                await sleep(1000);
+                switchTo(t, card, 1);
+                t.ok(`${mode}: SD asked for on a new socket`, await until(() => sockets.length === n + 2
+                    && openSockets() === 1 && asked(mode) === requests + 2, 3000), state());
+                sockets.at(-1).reply(ANSWERS[mode]);
+                const switched = performance.now();
+                // past HD's timeout, before SD's
+                await sleep(Math.max(0, answered + 2600 - performance.now()));
+                t.ok(`${mode}: past HD's timeout, before SD's: SD waits under its badge, no error`,
+                    performance.now() < switched + card.MEDIA_START_TIMEOUT && badge(card) === BADGE
+                    && !card.streamFailed && openSockets() === 1, state());
+                t.ok(`${mode}: SD's own wait ends it`, await until(() => card.streamFailed
+                    && badge(card) === 'error' && statusText(card) === card.t(`${mode}NoMedia`), 3000), state());
+                card.DISCONNECT_TIMEOUT = 100;
+                card.remove();
+                await sleep(300);
+            }
         },
     },
 

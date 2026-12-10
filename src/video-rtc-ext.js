@@ -49,7 +49,8 @@
  *   talk on (a talk-only `media`), across a network blip or a Home Assistant restart, so it is kept; one whose ICE
  *   has not started is dropped with the microphone kept for the reconnect's offer (onclose()), and so is one that
  *   has nothing to receive where the socket carried the picture beside it (socketCarriesStream): it would block
- *   that socket's reconnect for good.
+ *   that socket's reconnect for good. One kept whose first frame comes once upstream's reconnect has found it there
+ *   and connected nothing, and loses to the lost socket's MSE, connects anew as it goes (onpcvideo()).
  * - A peer connection left behind blocks upstream's reconnect: closePeerConnection() drops it, also for the
  *   card's close of a connect that failed for good (SpeakeasyCard.closeFailedConnect()).
  * - mjpeg / mp4: upstream turns the video's own controls off on every frame it draws into the poster (onmjpeg(),
@@ -57,6 +58,9 @@
  * - MSE whose first data never comes after go2rtc's answer (a source with no key frame): upstream waits for good.
  *   MEDIA_START_TIMEOUT after the answer it is out (watchMseMedia()): upstream's mjpeg fallback starts where MSE was
  *   the first mode, as on go2rtc's 'mse' error, and onmsefail() fires.
+ * - mjpeg / mp4 whose first frame never comes after go2rtc's answer: upstream waits for good. MEDIA_START_TIMEOUT
+ *   after the answer it is out (watchPosterMedia()): upstream's mjpeg fallback starts where mp4 was the first mode,
+ *   and onposterfail() fires. mjpeg, the last fallback, has nothing to fall back to.
  * - MSE whose codecs the browser refuses at go2rtc's answer (no SourceBuffer): upstream closes the socket, and its
  *   reconnect gets the same answer and fails the same way, every RECONNECT_TIMEOUT for good. MSE is out at once on
  *   the socket that stays open (onmse(), fallBackFromMse()), as above but without the wait.
@@ -170,10 +174,10 @@ export class VideoRTCExt extends VideoRTC {
 
         /**
          * How long a connected peer connection may go without its first frame (upstream's onpcvideo(), on the
-         * first 'loadeddata' of its tracks), and go2rtc's MSE without its first data after go2rtc's answer, in ms,
-         * before it counts as failed (watchPeerMedia(), watchMseMedia()). go2rtc answers once its source has
-         * started, but the picture comes with the camera's next key frame (H.264+ / smart codecs space them out) or
-         * after a transcoder's start.
+         * first 'loadeddata' of its tracks), go2rtc's MSE without its first data and its mjpeg / mp4 without their
+         * first frame after go2rtc's answer, in ms, before it counts as failed (watchPeerMedia(), watchMseMedia(),
+         * watchPosterMedia()). go2rtc answers once its source has started, but the picture comes with the camera's
+         * next key frame (H.264+ / smart codecs space them out) or after a transcoder's start.
          * @type {number}
          */
         this.MEDIA_START_TIMEOUT = 20000;
@@ -1047,8 +1051,11 @@ export class VideoRTCExt extends VideoRTC {
 
     /**
      * When MSE wins over WebRTC, upstream closes the pc and stops its senders' tracks, a talk's among them, with no
-     * 'ended' event: the talk ends as the user's end of it does (endDroppedTalk()). When WebRTC wins, the mjpeg-only
-     * connect fallBackFromHls() left for a reconnect (mjpegNext) is void.
+     * 'ended' event: the talk ends as the user's end of it does (endDroppedTalk()). Where go2rtc's socket was lost
+     * before that first frame came (onclose() kept the connection for a talk) and upstream's reconnect has already
+     * found it there and connected nothing, MSE "won" on the lost socket's codecs, and nothing else would connect:
+     * it connects now, as watchPeerMedia() does. When WebRTC wins, the mjpeg-only connect fallBackFromHls() left for
+     * a reconnect (mjpegNext) is void.
      * @param video2 {HTMLVideoElement}
      */
     onpcvideo(video2) {
@@ -1056,6 +1063,9 @@ export class VideoRTCExt extends VideoRTC {
         super.onpcvideo(video2);
         if (pc && !this.pc) {
             this.endDroppedTalk(pc);
+            // the socket alive: MSE plays on it; a reconnect still pending connects by itself now that the pc is gone;
+            // a pause the talk put off, applied above (stopForPause()), marked the socket closed
+            if (this.wsState !== WebSocket.CLOSED && !this.ws && !this.reconnectTID) this.onconnect();
         } else if (pc && this.pcState === WebSocket.OPEN) {
             // WebRTC won (pinned in UPSTREAM_CONTRACT) while the reconnect that would have asked for mjpeg was still
             // waiting for the pc to go. Nothing else clears the flag while the card stays visible and unpaused, so
@@ -1090,17 +1100,22 @@ export class VideoRTCExt extends VideoRTC {
      * controls off on every frame it draws into the poster, and nothing turns them on again. Whether the element
      * shows them is the embedder's choice (the card's `ui`): with `ui: false` they are the card's only controls,
      * and they stayed off for good, also on the video of a mode that plays after it (WebRTC winning over mp4) and
-     * of the next connect. Only JPEGs reach the poster: the fallback from MSE (fallBackFromMse()) shares the socket
-     * with go2rtc's MSE consumer.
+     * of the next connect. Only JPEGs reach the poster: the fallback from MSE or mp4 (fallBackFromMse(),
+     * fallBackFromPoster()) shares the socket with go2rtc's MSE or mp4 consumer. A first JPEG that never comes
+     * ends mjpeg (watchPosterMedia()).
      */
     onmjpeg() {
-        this.ondata = data => {
-            // a JPEG starts with its SOI marker: a fallback from MSE shares the socket with go2rtc's MSE consumer,
-            // whose fMP4 fragments come once its source sends a key frame (fallBackFromMse())
+        let framed = false;
+        const ondata = this.ondata = data => {
+            // a JPEG starts with its SOI marker: a fallback from MSE or mp4 shares the socket with go2rtc's consumer
+            // of that mode, whose data comes once its source sends a key frame (fallBackFromMse(),
+            // fallBackFromPoster())
             const head = new Uint8Array(data, 0, Math.min(2, data.byteLength));
             if (head[0] !== 0xFF || head[1] !== 0xD8) return;
+            framed = true;
             this.video.poster = 'data:image/jpeg;base64,' + VideoRTC.btoa(data);
         };
+        this.watchPosterMedia('mjpeg', ['mjpeg'], ondata, () => framed);
 
         this.send({type: 'mjpeg'});
     }
@@ -1109,8 +1124,10 @@ export class VideoRTCExt extends VideoRTC {
      * Replaces upstream (same steps) without its `this.video.controls = false`, as onmjpeg(). The helper video
      * only decodes go2rtc's chunks into the poster: it is never shown, and the user's pause stops its chunks with
      * the socket (stopForPause()). Unlike upstream, a chunk still decoding as its socket goes (a stream switch, a
-     * pause, WebRTC winning) draws nothing: its frame would land after the switch took the old stream's frame out
-     * of the poster (the card's dropOtherStreamFrame()), and stay there till the new stream's first.
+     * pause, WebRTC winning) or as mp4 is out (fallBackFromPoster()) draws nothing: its frame would land after the
+     * switch took the old stream's frame out of the poster (the card's dropOtherStreamFrame()), and stay there till
+     * the new stream's first, or over the error or the mjpeg fallback that followed. A first frame that never comes
+     * ends mp4 (watchPosterMedia()).
      */
     onmp4() {
         /** @type {HTMLCanvasElement} **/
@@ -1125,8 +1142,9 @@ export class VideoRTCExt extends VideoRTC {
         video2.muted = true;
 
         const ws = this.ws;
+        let framed = false;
         video2.addEventListener('loadeddata', () => {
-            if (this.ws !== ws) return;
+            if (this.ws !== ws || this.ondata !== ondata) return;
             if (!context) {
                 canvas.width = video2.videoWidth;
                 canvas.height = video2.videoHeight;
@@ -1135,14 +1153,78 @@ export class VideoRTCExt extends VideoRTC {
 
             context.drawImage(video2, 0, 0, canvas.width, canvas.height);
 
+            framed = true;
             this.video.poster = canvas.toDataURL('image/jpeg');
         });
 
-        this.ondata = data => {
+        const ondata = this.ondata = data => {
             video2.src = 'data:video/mp4;base64,' + VideoRTC.btoa(data);
         };
+        // go2rtc v1.7.0 and later answer the mp4 request as they answer MSE's, with a message of type 'mse'
+        // (pinned in UPSTREAM_CONTRACT: upstream asks one socket for only one of the two); go2rtc before v1.7.0
+        // answered it with a message of type 'mp4'
+        this.watchPosterMedia('mp4', ['mse', 'mp4'], ondata, () => framed);
 
         this.send({type: 'mp4', value: this.codecs(type => this.video.canPlayType(type))});
+    }
+
+    /**
+     * go2rtc's mjpeg or mp4 whose first frame never comes: upstream draws each one into the poster as it comes and
+     * waits for the first for good ("loading", or the mode's badge over no picture, with go2rtc's consumer held): a
+     * source that sends nothing, a transcoder that never starts, mp4 chunks the browser cannot decode. As
+     * watchMseMedia() for MSE, the wait is armed on go2rtc's answer to the request (a request go2rtc has yet to
+     * answer is left to go2rtc: it answers once its source has started, or sends the request's error), whether the
+     * mode came first or as upstream's mjpeg fallback. MEDIA_START_TIMEOUT later, with no frame drawn, the mode is out
+     * (fallBackFromPoster()). Spared: a frame that came, a socket gone or closing (the user's pause, a hidden tab's
+     * or a removed element's stop, a stream switch, a final error, WebRTC that won: onpcvideo() closes it), a mode
+     * another one replaced (this.ondata no longer its handler: the mjpeg fallback that followed mp4). Checked again
+     * later while the user's pause holds on an open socket (a talk spares it) or the element is not `visible` (a
+     * hidden tab or a scroll out of view whose stop is still to come): the stream is not to blame for no picture.
+     * @param {string} mode 'mjpeg' or 'mp4'
+     * @param {string[]} answers the types of go2rtc's answer to the mode's request
+     * @param {Function} ondata the mode's handler of go2rtc's binary data, this.ondata while the mode is on
+     * @param {function(): boolean} framed whether the mode has drawn a frame into the poster
+     */
+    watchPosterMedia(mode, answers, ondata, framed) {
+        const ws = this.ws;
+        const check = () => {
+            if (!ws || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+            if (this.ondata !== ondata || framed()) return;
+            if (this.userPaused || !this.visible) {
+                setTimeout(check, this.MEDIA_START_TIMEOUT);
+                return;
+            }
+            this.fallBackFromPoster(mode);
+        };
+        let armed = false;
+        // a key of its own: upstream's mjpeg fallback handler holds 'mjpeg' (startMjpegFallback() deletes it)
+        this.onmessage[`${mode}/answer`] = msg => {
+            if (!answers.includes(msg.type) || armed) return;
+            armed = true;
+            setTimeout(check, this.MEDIA_START_TIMEOUT);
+        };
+    }
+
+    /**
+     * go2rtc's mjpeg or mp4 brought no frame (watchPosterMedia()): its data is dropped (go2rtc's consumer lives as
+     * long as the socket, and a frame that comes late would land over what replaced it), upstream's mjpeg fallback
+     * starts where mp4 was the first mode (startMjpegFallback(), as on go2rtc's error of mp4), and onposterfail()
+     * tells the subclass. mjpeg is the last fallback: nothing follows it.
+     * @param {string} mode 'mjpeg' or 'mp4'
+     */
+    fallBackFromPoster(mode) {
+        this.ondata = null;
+        if (mode === 'mp4') this.startMjpegFallback('mp4');
+        this.onposterfail(mode);
+    }
+
+    /**
+     * Called when go2rtc's mjpeg or mp4 is out while its WebSocket stays open: it drew no frame MEDIA_START_TIMEOUT
+     * after go2rtc's answer (watchPosterMedia()). The other modes of the socket (WebRTC still connecting), or the
+     * mjpeg fallback just started after mp4, may still play; where none is left, nothing will.
+     * @param {string} mode 'mjpeg' or 'mp4'
+     */
+    onposterfail(mode) {
     }
 
     /**

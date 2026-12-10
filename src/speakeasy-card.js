@@ -9,7 +9,7 @@ import {DigitalPTZ} from '../vendor/digital-ptz.js';
 import {HLS_ENGINES, HlsPlayer, IS_CHROMIUM, isPlaylistUrl} from './hls-player.js';
 import {IframeEmbed, isHttpsUrl} from './iframe-embed.js';
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.1';
 
 /**
  * UI strings. English is the fallback; the language follows the Home Assistant
@@ -96,6 +96,8 @@ const STRINGS = {
         webrtcFailed: 'WebRTC connection failed',
         webrtcNoMedia: 'WebRTC connected, but no video or audio arrived',
         mseNoMedia: 'MSE started, but no video or audio arrived',
+        mjpegNoMedia: 'MJPEG started, but no picture arrived',
+        mp4NoMedia: 'MP4 started, but no picture arrived',
         mseCodecRefused: 'The browser cannot play these MSE codecs',
         signRetry: 'Home Assistant is unavailable, retrying',
         paused: 'Paused',
@@ -185,6 +187,8 @@ const STRINGS = {
         webrtcFailed: 'не удалось установить соединение WebRTC',
         webrtcNoMedia: 'WebRTC подключился, но ни видео, ни звук не пришли',
         mseNoMedia: 'MSE запущен, но ни видео, ни звук не пришли',
+        mjpegNoMedia: 'MJPEG запущен, но кадр не пришёл',
+        mp4NoMedia: 'MP4 запущен, но кадр не пришёл',
         mseCodecRefused: 'Браузер не может воспроизвести эти кодеки MSE',
         signRetry: 'Home Assistant недоступен, повторная попытка',
         paused: 'Пауза',
@@ -1817,8 +1821,8 @@ class SpeakeasyCard extends VideoRTCExt {
     /**
      * True while the stream shows an error that only a new connect clears: the HLS player's final error, a
      * go2rtc `mode` the browser cannot play (onnomode), a connect that failed, or go2rtc's error, a media error of
-     * its MSE source (bindMediaError) or MSE that is out (onmsefail) once no mode of the connection is left
-     * trying (`_pendingModes`).
+     * its MSE source (bindMediaError), MSE that is out (onmsefail) or mjpeg / mp4 with no frame (onposterfail) once
+     * no mode of the connection is left trying (`_pendingModes`).
      * Nothing plays then, and pressing play tries again.
      * @returns {boolean}
      */
@@ -2335,12 +2339,26 @@ class SpeakeasyCard extends VideoRTCExt {
                 case 'mse':
                 case 'mp4':
                 case 'mjpeg':
-                    this.setStatus(msg.type.toUpperCase(), this.loc(this.config.title));
+                    this.setStatus(this.answerBadge(msg.type), this.loc(this.config.title));
                     break;
             }
         };
 
         return result;
+    }
+
+    /**
+     * The badge of go2rtc's answer to a mode's request. go2rtc v1.7.0 and later answer mp4 as they answer MSE, with a
+     * message of type `mse` (the content type of its codecs); upstream asks one socket for only one of MSE, HLS and
+     * mp4 (pinned in UPSTREAM_CONTRACT), so an `mse` answer on a socket that asked for mp4 is mp4's: its badge is
+     * MP4, which also names it in the stats and ends the loading spinner over its frames (SPINNERLESS_MODES).
+     * go2rtc before v1.7.0 answered mp4 with a message of type `mp4`, MP4 as it is.
+     * @param {string} type the answer's type: 'hls', 'mse', 'mp4' or 'mjpeg'
+     * @returns {string} the badge
+     */
+    answerBadge(type) {
+        if (type === 'mse' && this._askedModes.includes('mp4')) return 'MP4';
+        return type.toUpperCase();
     }
 
     /**
@@ -2365,7 +2383,8 @@ class SpeakeasyCard extends VideoRTCExt {
 
     /**
      * Once a go2rtc connect has failed (streamFailed: go2rtc's error, a WebRTC failing on its own, a media error,
-     * MSE that is out (onmsefail), or go2rtc's HLS failing for good before it played, endGo2rtcHls),
+     * MSE that is out (onmsefail), mjpeg / mp4 with no frame (onposterfail), or go2rtc's HLS failing for good before
+     * it played, endGo2rtcHls),
      * pause the element where it claims to play (onStreamError), close the connection (closeFailedConnect), give an
      * element whose source failed one its own play button works on (replaceFailedSource), and bring the play button
      * to it.
@@ -2481,6 +2500,23 @@ class SpeakeasyCard extends VideoRTCExt {
     }
 
     /**
+     * go2rtc's mjpeg or mp4 drew no frame MEDIA_START_TIMEOUT after go2rtc's answer (VideoRTCExt.watchPosterMedia()):
+     * it is out of the attempt, as on go2rtc's error of it (noteModeError). Once no mode is left trying (the mjpeg
+     * fallback after mp4 is one, so is a WebRTC still connecting), the attempt has failed (streamFailed): the error,
+     * naming the mode, over the badge go2rtc's answer set, the idle socket closed without a retry
+     * (closeFailedConnect), and play tries again.
+     * @param {string} mode 'mjpeg' or 'mp4'
+     */
+    onposterfail(mode) {
+        super.onposterfail(mode);
+        if (!this._pendingModes.includes(mode)) return;
+        this._pendingModes = this._pendingModes.filter(pending => pending !== mode);
+        if (this._pendingModes.length) return;
+        if (!this._errorShown) this.setStatus('error', {key: mode === 'mp4' ? 'mp4NoMedia' : 'mjpegNoMedia'}, true);
+        this.endFailedAttempt();
+    }
+
+    /**
      * Take a go2rtc error off the modes still trying (`_pendingModes`). go2rtc starts an error with the request
      * that failed ('mse: …', 'webrtc/offer: …'), and WebRTC gives up only on its offer's error, as upstream's
      * handler does. An error that names none of the modes (Home Assistant's side of the connection) ends them
@@ -2523,7 +2559,7 @@ class SpeakeasyCard extends VideoRTCExt {
 
     /**
      * mjpeg: frames into the poster, the element never plays (playIntended) until WebRTC wins (onpcvideo). Started
-     * late as upstream's fallback (an error of the first mode, a WebRTC, MSE or go2rtc's HLS that failed on its
+     * late as upstream's fallback (an error of the first mode, a WebRTC, MSE, mp4 or go2rtc's HLS that failed on its
      * own), it is trying from now on.
      */
     onmjpeg() {

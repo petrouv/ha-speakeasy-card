@@ -405,6 +405,13 @@ UPSTREAM_CONTRACT = {
         "        this.send({type: 'mp4', value: this.codecs(type => this.video.canPlayType(type))});\n"
         '    }\n',
         '            this.onmp4();\n',
+        # ...mp4 only where neither MSE nor HLS was chosen: go2rtc v1.7.0 and later answer the mp4 request with a
+        # message of type `mse`, as they answer MSE's (before v1.7.0, of type `mp4`), so SpeakeasyCard.answerBadge()
+        # takes an `mse` answer on a socket that asked for mp4 for mp4's, and VideoRTCExt.onmp4() arms its first-frame
+        # wait on it (watchPosterMedia()). Should upstream ask one socket for both, the two answers could no longer be
+        # told apart
+        "        } else if (this.mode.includes('mp4')) {\n"
+        "            modes.push('mp4');\n",
         '                    this.onmjpeg();\n',
         '                this.onmjpeg();\n',
         # codecs(): the card's onmp4() and onhls() copies call upstream's, with the video's canPlayType wrapped in an
@@ -436,7 +443,10 @@ UPSTREAM_CONTRACT = {
         '                }, {once: true});\n'
         '                video2.srcObject = new MediaStream(tracks);\n',
         # ...and stops its senders' tracks, a talk's among them, with no 'ended' event: VideoRTCExt.onpcvideo() ends
-        # that talk (endDroppedTalk(): the microphone released, a pause the talk put off applied)
+        # that talk (endDroppedTalk(): the microphone released, a pause the talk put off applied). Where go2rtc's
+        # socket was lost before that frame and upstream's reconnect has fired (onclose(), pinned below: wsState
+        # CONNECTING, this.ws null, reconnectTID cleared) and found the connection there, it connects anew: nothing
+        # else would
         '            } else {\n'
         '                this.pcState = WebSocket.CLOSED;\n'
         '                if (this.pc) {\n'
